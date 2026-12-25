@@ -43,10 +43,14 @@ esac
 
 if command -v pbcopy >/dev/null 2>&1; then
     printf '%s' "$val" | pbcopy
-elif command -v xclip >/dev/null 2>&1; then
+elif [ -n "${WAYLAND_DISPLAY:-}" ] && command -v wl-copy >/dev/null 2>&1; then
+    printf '%s' "$val" | wl-copy
+elif [ -n "${DISPLAY:-}" ] && command -v xclip >/dev/null 2>&1; then
     printf '%s' "$val" | xclip -selection clipboard
+elif [ -n "${DISPLAY:-}" ] && command -v xsel >/dev/null 2>&1; then
+    printf '%s' "$val" | xsel -ib
 else
-    printf '%s' "$val"
-    exit 0
+    echo "错误：未找到剪贴板命令（pbcopy / wl-copy / xclip / xsel）" >&2
+    exit 1
 fi
 echo "已复制所选字段到剪贴板"

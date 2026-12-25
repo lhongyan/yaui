@@ -169,6 +169,42 @@ pub struct PreviewRunner {
     active: Option<ActiveJob>,
 }
 
+fn set_nonblocking<T: std::os::unix::io::AsRawFd>(handle: &T) {
+    unsafe {
+        let fd = handle.as_raw_fd();
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+    }
+}
+
+fn drain_pipe<R: std::io::Read>(slot: &mut Option<R>, buf: &mut Vec<u8>, max_keep: usize) {
+    let mut chunk = [0u8; 8192];
+    if let Some(p) = slot.as_mut() {
+        loop {
+            match p.read(&mut chunk) {
+                Ok(0) => {
+                    slot.take();
+                    break;
+                }
+                Ok(n) => {
+                    if buf.len() < max_keep {
+                        let keep = (max_keep - buf.len()).min(n);
+                        buf.extend_from_slice(&chunk[..keep]);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => {
+                    slot.take();
+                    break;
+                }
+            }
+        }
+    }
+}
+
 impl PreviewRunner {
     pub fn new(cmd: String) -> Self {
         Self::with_timeouts(cmd, Duration::from_millis(60), Duration::from_secs(5))
@@ -258,6 +294,8 @@ impl PreviewRunner {
         let cancel_thread = Arc::clone(&cancel);
         let timeout = self.timeout;
         std::thread::spawn(move || {
+            const OUT_CAP: usize = 32 * 1024 * 1024;
+            const ERR_CAP: usize = 64 * 1024;
             let kill_child = |child: &mut std::process::Child| {
                 #[cfg(unix)]
                 unsafe {
@@ -267,43 +305,53 @@ impl PreviewRunner {
             };
             use std::io::Write;
             let mut stdin = child.stdin.take();
-            #[cfg(unix)]
+            let mut stdout = child.stdout.take();
+            let mut stderr = child.stderr.take();
             if let Some(s) = &stdin {
-                use std::os::unix::io::AsRawFd;
-                let fd = s.as_raw_fd();
-                unsafe {
-                    let flags = libc::fcntl(fd, libc::F_GETFL);
-                    if flags >= 0 {
-                        let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-                    }
-                }
+                set_nonblocking(s);
+            }
+            if let Some(s) = &stdout {
+                set_nonblocking(s);
+            }
+            if let Some(s) = &stderr {
+                set_nonblocking(s);
             }
             let bytes = json.as_bytes();
             let mut written = 0usize;
+            let mut out_buf: Vec<u8> = Vec::new();
+            let mut err_buf: Vec<u8> = Vec::new();
             let start = Instant::now();
-            loop {
+            let status = loop {
                 if cancel_thread.load(Ordering::Relaxed) {
                     drop(stdin.take());
+                    drop(stdout.take());
+                    drop(stderr.take());
                     kill_child(&mut child);
                     let _ = child.wait();
                     return;
                 }
+                drain_pipe(&mut stdout, &mut out_buf, OUT_CAP);
+                drain_pipe(&mut stderr, &mut err_buf, ERR_CAP);
                 match child.try_wait() {
-                    Ok(Some(_)) => {
+                    Ok(Some(status)) => {
                         drop(stdin.take());
-                        break;
+                        break status;
                     }
                     Ok(None) => {
                         if start.elapsed() >= timeout {
                             drop(stdin.take());
+                            drop(stdout.take());
+                            drop(stderr.take());
                             kill_child(&mut child);
-                            let _ = child.wait_with_output();
+                            let _ = child.wait();
                             let _ = tx.send(Err("预览命令超时".to_string()));
                             return;
                         }
                     }
                     Err(e) => {
                         drop(stdin.take());
+                        drop(stdout.take());
+                        drop(stderr.take());
                         kill_child(&mut child);
                         let _ = child.wait();
                         let _ = tx.send(Err(format!("预览命令状态查询失败: {}", e)));
@@ -321,6 +369,7 @@ impl PreviewRunner {
                                     drop(stdin.take());
                                 }
                             }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                             Err(_) => drop(stdin.take()),
                         }
@@ -330,21 +379,28 @@ impl PreviewRunner {
                 }
 
                 std::thread::sleep(Duration::from_millis(10));
+            };
+
+            let drain_start = Instant::now();
+            while (stdout.is_some() || stderr.is_some()) && drain_start.elapsed() < Duration::from_millis(200) {
+                drain_pipe(&mut stdout, &mut out_buf, OUT_CAP);
+                drain_pipe(&mut stderr, &mut err_buf, ERR_CAP);
+                if stdout.is_some() || stderr.is_some() {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
             }
-            match child.wait_with_output() {
-                Ok(out) if out.status.success() => {
-                    let text = String::from_utf8_lossy(&out.stdout);
-                    let _ = tx.send(Ok(text.trim_end_matches(['\r', '\n']).to_string()));
-                }
-                Ok(out) => {
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    let short: String = stderr.chars().take(2000).collect();
-                    let code = out.status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".to_string());
-                    let _ = tx.send(Err(format!("预览命令退出码 {}:\n{}", code, short.trim_end())));
-                }
-                Err(e) => {
-                    let _ = tx.send(Err(format!("预览命令读取输出失败: {}", e)));
-                }
+            drop(stdout.take());
+            drop(stderr.take());
+            let _ = child.wait();
+
+            if status.success() {
+                let text = String::from_utf8_lossy(&out_buf);
+                let _ = tx.send(Ok(text.trim_end_matches(['\r', '\n']).to_string()));
+            } else {
+                let stderr = String::from_utf8_lossy(&err_buf);
+                let short: String = stderr.chars().take(2000).collect();
+                let code = status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".to_string());
+                let _ = tx.send(Err(format!("预览命令退出码 {}:\n{}", code, short.trim_end())));
             }
         });
 
@@ -541,5 +597,30 @@ mod tests {
         drop(r);
         assert!(start.elapsed() < Duration::from_millis(200));
         std::thread::sleep(Duration::from_millis(50));
+    }
+
+    #[test]
+    fn runner_large_stdout_over_pipe_capacity_succeeds() {
+        let mut r = PreviewRunner::with_timeouts(
+            "awk 'BEGIN{for(i=0;i<20000;i++)printf \"abcdefghij\"}'".to_string(),
+            Duration::from_millis(5),
+            Duration::from_secs(5),
+        );
+        r.request(11, "{\"path\":\"big\"}".to_string());
+        let start = Instant::now();
+        let mut found = None;
+        while start.elapsed() < Duration::from_secs(3) {
+            for (seq, res) in r.poll() {
+                if seq == 11 {
+                    found = Some(res);
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let text = found.expect("large stdout result not received within 3s").expect("command failed");
+        assert_eq!(text.len(), 200_000);
     }
 }

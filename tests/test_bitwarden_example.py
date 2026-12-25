@@ -147,6 +147,97 @@ class BitwardenExampleTest(unittest.TestCase):
             self.assertIn("password", [entry.get("id") for entry in menu])
             self.assertEqual(clip_path.read_text(encoding="utf-8"), "fake-pw-999")
 
+    def test_bw_copy_script_no_clipboard_tool_leaks_nothing_to_stdout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            clean_bin = base / "clean_bin"
+            clean_bin.mkdir()
+            stub_bin = base / "stub_bin"
+            stub_bin.mkdir()
+
+            excluded = {"pbcopy", "xclip", "xsel", "wl-copy"}
+            for sysdir in (Path("/usr/bin"), Path("/bin")):
+                if not sysdir.is_dir():
+                    continue
+                for entry in sysdir.iterdir():
+                    if entry.name in excluded:
+                        continue
+                    dst = clean_bin / entry.name
+                    if dst.exists() or dst.is_symlink():
+                        continue
+                    try:
+                        os.symlink(entry, dst)
+                    except FileExistsError:
+                        pass
+
+            def write_exe(path, content):
+                path.write_text(content, encoding="utf-8")
+                path.chmod(0o755)
+
+            item_json = json.dumps({
+                "id": "item-1",
+                "name": "Mail",
+                "login": {
+                    "password": "fake-pw-999",
+                    "username": "10908",
+                    "uris": [{"uri": "https://mail.example.com"}],
+                },
+            })
+            write_exe(
+                stub_bin / "bw",
+                "#!/usr/bin/env bash\n"
+                'if [ "${1:-}" = "status" ]; then\n'
+                '    echo \'{"status":"unlocked"}\'\n'
+                "    exit 0\n"
+                "fi\n"
+                'if [ "${1:-}" = "list" ] && [ "${2:-}" = "items" ]; then\n'
+                f"    printf '%s\\n' {shlex.quote(json.dumps([json.loads(item_json)]))}\n"
+                "    exit 0\n"
+                "fi\n"
+                'if [ "${1:-}" = "get" ] && [ "${2:-}" = "item" ] && [ "${3:-}" = "item-1" ]; then\n'
+                f"    printf '%s\\n' {shlex.quote(item_json)}\n"
+                "    exit 0\n"
+                "fi\n"
+                'if [ "${1:-}" = "get" ] && [ "${2:-}" = "password" ] && [ "${3:-}" = "item-1" ]; then\n'
+                "    echo 'fake-pw-999'\n"
+                "    exit 0\n"
+                "fi\n"
+                "exit 1\n",
+            )
+            selector = base / "fake-yaziui"
+            write_exe(
+                selector,
+                "#!/usr/bin/env bash\n"
+                f'count_file={shlex.quote(str(base / "yaziui_calls"))}\n'
+                'n=0\n'
+                '[ -f "$count_file" ] && n=$(cat "$count_file")\n'
+                'n=$((n + 1))\n'
+                'printf "%s\\n" "$n" > "$count_file"\n'
+                'if [ "$n" -eq 1 ]; then\n'
+                '    cat >/dev/null\n'
+                '    printf "item-1\\n"\n'
+                'elif [ "$n" -eq 2 ]; then\n'
+                '    cat >/dev/null\n'
+                '    printf "password\\n"\n'
+                "fi\n"
+                "exit 0\n",
+            )
+
+            env = os.environ.copy()
+            env["PATH"] = str(stub_bin) + os.pathsep + str(clean_bin)
+            env["YAZIUI_BIN"] = str(selector)
+            env.pop("WAYLAND_DISPLAY", None)
+            env.pop("DISPLAY", None)
+
+            res = subprocess.run(
+                ["bash", str(ROOT / "examples" / "bw-copy.sh")],
+                env=env, text=True, capture_output=True, timeout=15,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertEqual(res.stdout, "")
+            self.assertNotIn("fake-pw-999", res.stderr)
+            self.assertNotIn("fake-pw-999", res.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

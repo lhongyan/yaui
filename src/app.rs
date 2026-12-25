@@ -4,7 +4,7 @@ use crate::preview::{
     build_own_preview, classify_text_lines, default_json_preview, preview_cmd_input_json, LineKind,
     PreviewLine, PreviewRunner,
 };
-use crate::vim::{VimKey, VimOutcome, VimState};
+use crate::vim::{VimKey, VimMode, VimOutcome, VimState};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -275,7 +275,8 @@ impl App {
             }
             return;
         }
-        if key.code == KeyCode::F(1) || key.code == KeyCode::Char('~') {
+        let in_preview_search = self.focus == Focus::Preview && self.vim.mode == VimMode::Search;
+        if key.code == KeyCode::F(1) || (key.code == KeyCode::Char('~') && !in_preview_search) {
             self.help_open = true;
             return;
         }
@@ -311,7 +312,7 @@ impl App {
             return;
         }
 
-        if key.code == KeyCode::Char('F') && !key.modifiers.contains(KeyModifiers::CONTROL) {
+        if key.code == KeyCode::Char('F') && !in_preview_search && !key.modifiers.contains(KeyModifiers::CONTROL) {
             if !self.full_preview {
                 self.full_prev_focus = self.focus;
                 self.full_preview = true;
@@ -322,6 +323,9 @@ impl App {
             return;
         }
         if key.code == KeyCode::Char('p') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            if in_preview_search {
+                return;
+            }
             self.focus = match self.focus {
                 Focus::List => Focus::Preview,
                 Focus::Preview => Focus::List,
@@ -614,5 +618,44 @@ mod tests {
         app.handle_key(key('q'));
         assert!(!app.help_open);
         assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn preview_search_mode_does_not_trigger_global_shortcuts() {
+        let (mut app, _) = make_app(
+            json!([{ "name": "leaf", "preview": { "text": "F~ match line\nplain" } }]),
+            OutputFormat::Name,
+        );
+        app.handle_key(key('l'));
+        assert_eq!(app.focus, Focus::Preview);
+        app.handle_key(key('/'));
+        assert_eq!(app.vim.mode, VimMode::Search);
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('F'), KeyModifiers::NONE));
+        app.handle_key(KeyEvent::new(KeyCode::Char('~'), KeyModifiers::NONE));
+        assert!(!app.full_preview);
+        assert!(!app.help_open);
+        assert_eq!(app.vim.mode, VimMode::Search);
+        assert_eq!(app.vim.search_input, "F~");
+
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert_eq!(app.focus, Focus::Preview);
+        assert_eq!(app.vim.mode, VimMode::Search);
+
+        app.handle_key(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE));
+        assert!(app.help_open);
+        assert_eq!(app.vim.mode, VimMode::Search);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app.help_open);
+        assert_eq!(app.vim.mode, VimMode::Search);
+        assert_eq!(app.focus, Focus::Preview);
+
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.vim.last_search, "F~");
+        assert_eq!(app.vim.mode, VimMode::Normal);
+
+        assert!(!app.full_preview);
+        app.handle_key(key('F'));
+        assert!(app.full_preview);
     }
 }

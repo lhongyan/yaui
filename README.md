@@ -211,10 +211,10 @@ find ~/.password-store -name '*.gpg' | sed 's|.*\.password-store/||; s|\.gpg$||'
 python3 examples/bitwarden.py | yaziui -o id
 ```
 
-选中条目后 `stdout` 输出条目 `id`（即 Bitwarden item id）。例如接着获取密码（注意这会打印到终端）：
+选中条目后 `stdout` 输出条目 `id`（即 Bitwarden item id）。例如把密码直接送入剪贴板而不打印到终端（macOS 可把 `xclip -selection clipboard` 换成 `pbcopy`；想交互选择字段推荐直接用方式 B）：
 
 ```bash
-item_id="$(python3 examples/bitwarden.py | yaziui -o id)" && [ -n "$item_id" ] && bw get password "$item_id"
+item_id="$(python3 examples/bitwarden.py | yaziui -o id)" && [ -n "$item_id" ] && bw get password "$item_id" | xclip -selection clipboard
 ```
 
 ### 方式 B：两步选条目 + 选字段复制
@@ -223,7 +223,7 @@ item_id="$(python3 examples/bitwarden.py | yaziui -o id)" && [ -n "$item_id" ] &
 bash examples/bw-copy.sh
 ```
 
-流程：先检查 `bw status`（若 `locked` 会调用 `bw unlock --raw` 获取会话，未登录则报错退出）→ 第一步用 `yaziui` 选条目 → 第二步列出该条目实际存在的字段（`密码` / `用户名` / `TOTP 动态码` / `网址` / `备注`）再用一次 `yaziui` 选择 → 用 `bw get password|username|totp`（网址、备注从 JSON 提取）取值并复制到剪贴板（优先 `pbcopy`，其次 `xclip -selection clipboard`；两者都没有则打印到 `stdout`）。按 `Esc`/`q` 取消某一步会直接结束且不复制。
+流程：先检查 `bw status`（若 `locked` 会调用 `bw unlock --raw` 获取会话，未登录则报错退出）→ 第一步用 `yaziui` 选条目 → 第二步列出该条目实际存在的字段（`密码` / `用户名` / `TOTP 动态码` / `网址` / `备注`）再用一次 `yaziui` 选择 → 用 `bw get password|username|totp`（网址、备注从 JSON 提取）取值并复制到剪贴板（优先 `pbcopy`；设置 `WAYLAND_DISPLAY` 时其次 `wl-copy`；设置 `DISPLAY` 时其次 `xclip -selection clipboard`、`xsel -ib`）。找不到剪贴板命令时向 `stderr` 输出固定错误提示并以退出码 `1` 结束，不会把字段值打印到 `stdout` 或终端。按 `Esc`/`q` 取消某一步会直接结束且不复制。
 
 也可以给脚本起个别名（示例，不加进任何自动配置）：
 

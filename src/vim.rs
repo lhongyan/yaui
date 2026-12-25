@@ -353,7 +353,16 @@ impl VimState {
         }
     }
 
-    fn handle_operator(&mut self, key: VimKey, lines: &[PreviewLine], _viewport: (usize, usize)) -> VimOutcome {
+    fn yank_all(&mut self, lines: &[PreviewLine], viewport: (usize, usize)) -> VimOutcome {
+        let text = lines.iter().map(|l| l.display.as_str()).collect::<Vec<_>>().join("\n");
+        let line_no = self.line;
+        let out = self.finish_yank(text, "全文", line_no);
+        self.clamp_col(lines);
+        self.ensure_visible(viewport);
+        out
+    }
+
+    fn handle_operator(&mut self, key: VimKey, lines: &[PreviewLine], viewport: (usize, usize)) -> VimOutcome {
         use crate::preview::LineKind;
         if key == VimKey::Esc {
             self.reset_to_normal();
@@ -397,6 +406,7 @@ impl VimState {
             "k" => self.yank_range(lines, self.line.saturating_sub(n), self.line, "多行"),
             "G" => self.yank_range(lines, self.line, last, "多行"),
             "gg" => self.yank_range(lines, 0, self.line, "多行"),
+            "gy" => self.yank_all(lines, viewport),
             "}" => {
                 let mut e = (self.line + 1..lines.len()).find(|&i| lines[i].kind == LineKind::Blank).map(|i| i.saturating_sub(1)).unwrap_or(last);
                 if e < self.line { e = self.line; }
@@ -520,7 +530,7 @@ impl VimState {
                 let out = self.finish_yank(text, "单词", line_no);
                 self.col = s;
                 self.clamp_col(lines);
-                self.ensure_visible(_viewport);
+                self.ensure_visible(viewport);
                 out
             }
             _ => {
@@ -669,6 +679,9 @@ impl VimState {
                 }
             }
             VimMode::Normal => {
+                if self.pending == "g" && key == VimKey::Char('y') {
+                    return self.yank_all(lines, viewport);
+                }
                 if self.pending == "g" && key != VimKey::Char('g') {
                     self.pending.clear();
                 }
@@ -1070,5 +1083,27 @@ mod tests {
         let out = press_seq(&mut vc, "q", &ls3);
         assert_eq!(out, VimOutcome::None);
         assert_eq!(vc.mode, VimMode::Normal);
+    }
+
+    #[test]
+    fn gy_yanks_all_lines_in_both_sequences() {
+        let ls = lines_of(&["r1", "r2", "r3"]);
+        let expected = VimOutcome::Yank { text: "r1\nr2\nr3".into(), label: "全文".into() };
+
+        let mut s = VimState::new();
+        s.line = 1;
+        assert_eq!(press_seq(&mut s, "g", &ls), VimOutcome::None);
+        assert_eq!(press_seq(&mut s, "y", &ls), expected);
+        assert_eq!(s.mode, VimMode::Normal);
+        assert_eq!(s.line, 1);
+
+        let mut s2 = VimState::new();
+        s2.line = 2;
+        assert_eq!(press_seq(&mut s2, "y", &ls), VimOutcome::None);
+        assert_eq!(s2.mode, VimMode::Operator('y'));
+        assert_eq!(press_seq(&mut s2, "g", &ls), VimOutcome::None);
+        assert_eq!(press_seq(&mut s2, "y", &ls), expected);
+        assert_eq!(s2.mode, VimMode::Normal);
+        assert_eq!(s2.line, 2);
     }
 }

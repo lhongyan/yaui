@@ -276,6 +276,222 @@ pub fn matches_subseq(query: &str, target: &str) -> bool {
     true
 }
 
+fn jsonl_field_value(v: &Value) -> Option<String> {
+    match v {
+        Value::Null => None,
+        Value::String(s) if s.is_empty() => None,
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Array(arr) => {
+            if arr.iter().all(|x| matches!(x, Value::String(_) | Value::Number(_) | Value::Bool(_))) {
+                Some(arr.iter().map(value_as_string).collect::<Vec<_>>().join(", "))
+            } else {
+                serde_json::to_string(arr).ok()
+            }
+        }
+        Value::Object(_) => serde_json::to_string(v).ok(),
+    }
+}
+
+fn is_secret_key(key: &str) -> bool {
+    let l = key.to_lowercase();
+    l.contains("password") || l.contains("passwd") || l.contains("token") || l.contains("secret") || l.contains("apikey") || l.contains("api_key")
+}
+
+fn pick_name_key(obj: &serde_json::Map<String, Value>, name_field: Option<&str>) -> Option<String> {
+    if let Some(nf) = name_field {
+        if let Some(v) = obj.get(nf).and_then(jsonl_field_value) {
+            if !v.is_empty() {
+                return Some(nf.to_string());
+            }
+        }
+    }
+    for candidate in ["name", "title", "id"] {
+        if let Some(v) = obj.get(candidate).and_then(jsonl_field_value) {
+            if !v.is_empty() {
+                return Some(candidate.to_string());
+            }
+        }
+    }
+    None
+}
+
+impl Arena {
+    fn push_custom_node(
+        &mut self,
+        parent: Option<usize>,
+        id: Option<String>,
+        name: String,
+        is_dir: bool,
+        preview: Option<PreviewSpec>,
+        raw: Value,
+    ) -> usize {
+        let lower_name = name.to_lowercase();
+        let path = match parent {
+            Some(p) => format!("{}/{}", self.nodes[p].path, name),
+            None => name.clone(),
+        };
+        let idx = self.nodes.len();
+        self.nodes.push(Node {
+            id,
+            name,
+            lower_name,
+            parent,
+            children: Vec::new(),
+            is_dir,
+            path,
+            preview,
+            raw,
+        });
+        match parent {
+            Some(p) => self.nodes[p].children.push(idx),
+            None => self.roots.push(idx),
+        }
+        idx
+    }
+
+    pub fn from_tsv(text: &str, key_cols: &[usize], header: bool) -> Arena {
+        // key_cols are 0-based indices here; default first column
+        let kc: Vec<usize> = if key_cols.is_empty() { vec![0] } else { key_cols.to_vec() };
+        let max_kc = *kc.iter().max().unwrap_or(&0);
+        let mut arena = Arena::default();
+        let mut dir_map: HashMap<(Option<usize>, String), usize> = HashMap::new();
+        let mut header_names: Vec<String> = Vec::new();
+        let mut saw_header = false;
+
+        for raw_line in text.lines() {
+            let line = raw_line.trim_end_matches('\r');
+            if line.trim().is_empty() {
+                continue;
+            }
+            let cells: Vec<&str> = line.split('\t').collect();
+            if header && !saw_header {
+                header_names = cells.iter().map(|s| s.to_string()).collect();
+                saw_header = true;
+                continue;
+            }
+            if cells.len() <= max_kc {
+                continue; // skip short/footer lines
+            }
+            let segs: Vec<String> = kc.iter().map(|&i| cells[i].to_string()).collect();
+            if segs.iter().any(|s| s.trim().is_empty()) {
+                continue;
+            }
+            let mut parent: Option<usize> = None;
+            for seg in &segs[..segs.len() - 1] {
+                let key = (parent, seg.clone());
+                let dir_idx = if let Some(&d) = dir_map.get(&key) {
+                    d
+                } else {
+                    let d = arena.push_custom_node(parent, None, seg.clone(), true, None, serde_json::json!({}));
+                    // fix raw path after full path known
+                    let p = arena.nodes[d].path.clone();
+                    arena.nodes[d].raw = serde_json::json!({"name": seg, "path": p});
+                    dir_map.insert(key, d);
+                    d
+                };
+                parent = Some(dir_idx);
+            }
+            let mut fields = Vec::new();
+            for (col, cell) in cells.iter().enumerate() {
+                if kc.contains(&col) {
+                    continue;
+                }
+                let label = header_names
+                    .get(col)
+                    .filter(|s| !s.trim().is_empty())
+                    .cloned()
+                    .unwrap_or_else(|| format!("字段{}", col + 1));
+                fields.push(Field { label, value: cell.to_string(), secret: false });
+            }
+            let preview = if fields.is_empty() { None } else { Some(PreviewSpec::Sections(vec![Section { title: "详情".to_string(), fields }])) };
+            let raw = Value::Array(cells.iter().map(|c| Value::String(c.to_string())).collect());
+            let leaf_name = segs.last().cloned().unwrap_or_default();
+            arena.push_custom_node(parent, None, leaf_name, false, preview, raw);
+        }
+        arena
+    }
+
+    pub fn from_jsonl(text: &str, name_field: Option<&str>, group_field: Option<&str>) -> Result<Arena, String> {
+        let mut arena = Arena::default();
+        let mut group_dirs: HashMap<String, usize> = HashMap::new();
+        let mut line_no = 0usize;
+
+        for raw_line in text.lines() {
+            let line = raw_line.trim_end_matches('\r').trim();
+            if line.is_empty() {
+                continue;
+            }
+            line_no += 1;
+            let val: Value = serde_json::from_str(line).map_err(|e| format!("JSONL 第 {} 行不是合法 JSON: {}", line_no, e))?;
+            let obj = val.as_object().ok_or_else(|| format!("JSONL 第 {} 行必须是 JSON 对象", line_no))?;
+
+            let parent = if let Some(gf) = group_field {
+                let gname = obj.get(gf).map(value_as_string).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "未分组".to_string());
+                if let Some(&d) = group_dirs.get(&gname) {
+                    Some(d)
+                } else {
+                    let d = arena.push_custom_node(None, None, gname.clone(), true, None, serde_json::json!({"name": gname}));
+                    group_dirs.insert(gname, d);
+                    Some(d)
+                }
+            } else {
+                None
+            };
+
+            Self::add_jsonl_node(&mut arena, &val, parent, name_field, line_no)?;
+        }
+        Ok(arena)
+    }
+
+    fn add_jsonl_node(arena: &mut Arena, val: &Value, parent: Option<usize>, name_field: Option<&str>, line_no: usize) -> Result<usize, String> {
+        let obj = val.as_object().ok_or_else(|| format!("JSONL 第 {} 行节点必须是 JSON 对象", line_no))?;
+        let chosen_key = pick_name_key(obj, name_field);
+        let name = chosen_key
+            .as_ref()
+            .and_then(|k| obj.get(k))
+            .and_then(jsonl_field_value)
+            .unwrap_or_else(|| format!("#{}", line_no));
+        let id = obj.get("id").and_then(jsonl_field_value).filter(|s| !s.is_empty());
+
+        let children_arr = match obj.get("children") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(arr)) => Some(arr.clone()),
+            _ => return Err(format!("JSONL 第 {} 行 children 必须是数组或 null", line_no)),
+        };
+        let is_dir = children_arr.is_some();
+
+        let preview = match parse_preview(obj.get("preview")) {
+            Some(p) => Some(p),
+            None => {
+                let mut fields = Vec::new();
+                for (k, v) in obj {
+                    if k == "children" || k == "preview" || Some(k) == chosen_key.as_ref() {
+                        continue;
+                    }
+                    if let Some(value) = jsonl_field_value(v) {
+                        let secret = is_secret_key(k);
+                        fields.push(Field { label: k.clone(), value, secret });
+                    }
+                }
+                if fields.is_empty() { None } else { Some(PreviewSpec::Sections(vec![Section { title: "详情".to_string(), fields }])) }
+            }
+        };
+
+        let idx = arena.push_custom_node(parent, id, name, is_dir, preview, val.clone());
+        if let Some(ch) = children_arr {
+            let mut child_idxs = Vec::new();
+            for child in &ch {
+                let c = Self::add_jsonl_node(arena, child, Some(idx), name_field, line_no)?;
+                child_idxs.push(c);
+            }
+            arena.nodes[idx].children = child_idxs;
+        }
+        Ok(idx)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,5 +592,61 @@ mod tests {
         assert!(matches_subseq("", "anything"));
         assert!(!matches_subseq("xyz", "abc"));
         assert_eq!(a.id_of(a.roots[0]), "Hand-China eip 10908");
+    }
+
+    #[test]
+    fn tsv_hierarchy_header_fields_and_short_rows() {
+        let t = "NS\tNAME\tIMAGE\tSTATUS\nns1\tpod-a\tnginx:1\trunning\nns1\tpod-b\tredis:7\tok\nns2\tpod-c\tbusybox\tok\nfooter-line\n";
+        let a = Arena::from_tsv(t, &[0, 1], true); // key cols 0,1 (0-based)
+        assert_eq!(a.roots.len(), 2);
+        let ns1 = a.roots[0];
+        assert_eq!(a.nodes[ns1].name, "ns1");
+        assert!(a.nodes[ns1].is_dir);
+        assert_eq!(a.nodes[ns1].children.len(), 2);
+        let pod_a = a.nodes[ns1].children[0];
+        assert!(!a.nodes[pod_a].is_dir);
+        assert_eq!(a.nodes[pod_a].path, "ns1/pod-a");
+        match a.nodes[pod_a].preview.as_ref().unwrap() {
+            PreviewSpec::Sections(s) => {
+                assert_eq!(s[0].fields.len(), 2);
+                assert_eq!(s[0].fields[0].label, "IMAGE");
+                assert_eq!(s[0].fields[0].value, "nginx:1");
+                assert_eq!(s[0].fields[1].label, "STATUS");
+            }
+            _ => panic!("expected sections"),
+        }
+        // raw json output is original cells array
+        assert_eq!(a.nodes[pod_a].raw[0], serde_json::json!("ns1"));
+
+        // without header labels fall back to 字段N, default key col 0 only
+        let b = Arena::from_tsv("g\tval\nx\ty", &[], false);
+        assert_eq!(b.roots.len(), 2);
+        match b.nodes[b.roots[0]].preview.as_ref().unwrap() {
+            PreviewSpec::Sections(s) => assert_eq!(s[0].fields[0].label, "字段2"),
+            _ => panic!("expected sections"),
+        }
+    }
+
+    #[test]
+    fn jsonl_groups_fields_secret_mask_and_original_raw() {
+        let jl = "{\"ns\":\"prod\",\"app\":\"api\",\"image\":\"nginx\",\"token\":\"tok123\"}\n{\"ns\":\"dev\",\"app\":\"web\",\"image\":\"busybox\"}\n";
+        let a = Arena::from_jsonl(jl, Some("app"), Some("ns")).unwrap();
+        assert_eq!(a.roots.len(), 2);
+        let prod = a.nodes[a.roots[0]].children[0];
+        assert_eq!(a.nodes[prod].name, "api");
+        assert_eq!(a.nodes[prod].path, "prod/api");
+        assert_eq!(a.nodes[prod].raw["ns"], serde_json::json!("prod"));
+        match a.nodes[prod].preview.as_ref().unwrap() {
+            PreviewSpec::Sections(s) => {
+                assert!(s[0].fields.iter().all(|f| f.label != "app"), "name field excluded from card");
+                let tok = s[0].fields.iter().find(|f| f.label == "token").unwrap();
+                assert!(tok.secret);
+            }
+            _ => panic!("expected sections"),
+        }
+        // malformed line returns error with line number
+        assert!(Arena::from_jsonl("{\"a\":1}\nbad-json", None, None).is_err());
+        // non-object line errors
+        assert!(Arena::from_jsonl("[1,2]", None, None).is_err());
     }
 }

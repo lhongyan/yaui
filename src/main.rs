@@ -4,7 +4,7 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 use yaui::app::App;
 use yaui::clipboard::copy_text;
-use yaui::input::{parse_cli, parse_input, HELP_TEXT};
+use yaui::input::{parse_cli, parse_input_with, HELP_TEXT};
 use yaui::tty::{read_stdin_to_end, redirect_stdin_to_tty, TerminalSession};
 
 fn main() -> ExitCode {
@@ -40,7 +40,7 @@ fn run() -> u8 {
             return 2;
         }
     };
-    let arena = match parse_input(cli.input_format, cli.delimiter, &bytes) {
+    let arena = match parse_input_with(&cli, &bytes) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("输入数据错误: {}", e);

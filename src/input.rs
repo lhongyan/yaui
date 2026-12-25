@@ -3,6 +3,8 @@ use crate::model::Arena;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputFormat {
     Json,
+    Jsonl,
+    Tsv,
     Paths,
 }
 
@@ -30,6 +32,10 @@ pub struct Cli {
     pub preview_cmd: Option<String>,
     pub theme: ThemeName,
     pub no_icons: bool,
+    pub key_cols: Option<Vec<usize>>,
+    pub header: bool,
+    pub name_field: Option<String>,
+    pub group_field: Option<String>,
     pub help: bool,
 }
 
@@ -42,6 +48,10 @@ impl Default for Cli {
             preview_cmd: None,
             theme: ThemeName::Gruvbox,
             no_icons: false,
+            key_cols: None,
+            header: false,
+            name_field: None,
+            group_field: None,
             help: false,
         }
     }
@@ -53,8 +63,13 @@ yaui - yazi-style hierarchical TUI selector
 Usage: cmd | yaui [OPTIONS]
 
 Options:
-  --input-format <json|paths>  Input format on stdin (default: json)
+  --input-format <json|jsonl|tsv|paths>
+                               Input format on stdin (default: json)
   --delimiter <char>           Path separator for paths mode (default: /)
+  --key-cols <1,2,...>         tsv only: 1-based columns forming hierarchy (default: col 1)
+  --header                     tsv only: first row is header names for card field labels
+  --name-field <key>           jsonl only: field used as item name (default name/title/id)
+  --group-field <key>          jsonl only: group items into dirs by this field's value
   -o, --output <json|id|name|path>
                                Format of selected node printed to stdout (default: json)
   --preview-cmd <cmd>          External preview command; receives node JSON on stdin
@@ -77,9 +92,45 @@ pub fn parse_cli(args: &[String]) -> Result<Cli, String> {
                 let val = args.get(i).ok_or("--input-format 缺少参数")?;
                 cli.input_format = match val.as_str() {
                     "json" => InputFormat::Json,
+                    "jsonl" => InputFormat::Jsonl,
+                    "tsv" => InputFormat::Tsv,
                     "paths" => InputFormat::Paths,
                     _ => return Err(format!("未知 input-format: {}", val)),
                 };
+            }
+            "--key-cols" => {
+                i += 1;
+                let val = args.get(i).ok_or("--key-cols 缺少参数")?;
+                let mut cols = Vec::new();
+                for part in val.split(',') {
+                    let p = part.trim();
+                    let c: usize = p.parse().map_err(|_| format!("--key-cols 非法列号: {}", p))?;
+                    if c == 0 {
+                        return Err("--key-cols 列号从 1 开始（不支持 0）".to_string());
+                    }
+                    cols.push(c);
+                }
+                if cols.is_empty() {
+                    return Err("--key-cols 不能为空".to_string());
+                }
+                cli.key_cols = Some(cols);
+            }
+            "--header" => cli.header = true,
+            "--name-field" => {
+                i += 1;
+                let val = args.get(i).ok_or("--name-field 缺少参数")?;
+                if val.is_empty() {
+                    return Err("--name-field 不能为空".to_string());
+                }
+                cli.name_field = Some(val.clone());
+            }
+            "--group-field" => {
+                i += 1;
+                let val = args.get(i).ok_or("--group-field 缺少参数")?;
+                if val.is_empty() {
+                    return Err("--group-field 不能为空".to_string());
+                }
+                cli.group_field = Some(val.clone());
             }
             "--delimiter" => {
                 i += 1;
@@ -118,12 +169,25 @@ pub fn parse_cli(args: &[String]) -> Result<Cli, String> {
         }
         i += 1;
     }
+    if (cli.key_cols.is_some() || cli.header) && cli.input_format != InputFormat::Tsv {
+        return Err("--key-cols / --header 仅用于 --input-format tsv".to_string());
+    }
+    if (cli.name_field.is_some() || cli.group_field.is_some()) && cli.input_format != InputFormat::Jsonl {
+        return Err("--name-field / --group-field 仅用于 --input-format jsonl".to_string());
+    }
     Ok(cli)
 }
 
 pub fn parse_input(format: InputFormat, delimiter: char, bytes: &[u8]) -> Result<Arena, String> {
+    let mut cli = Cli::default();
+    cli.input_format = format;
+    cli.delimiter = delimiter;
+    parse_input_with(&cli, bytes)
+}
+
+pub fn parse_input_with(cli: &Cli, bytes: &[u8]) -> Result<Arena, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "stdin 不是有效的 UTF-8 文本".to_string())?;
-    match format {
+    match cli.input_format {
         InputFormat::Json => {
             let trimmed = text.trim();
             if trimmed.is_empty() {
@@ -133,7 +197,16 @@ pub fn parse_input(format: InputFormat, delimiter: char, bytes: &[u8]) -> Result
                 serde_json::from_str(trimmed).map_err(|e| format!("JSON 解析失败: {}", e))?;
             Arena::from_json(&value)
         }
-        InputFormat::Paths => Ok(Arena::from_paths(text, delimiter)),
+        InputFormat::Paths => Ok(Arena::from_paths(text, cli.delimiter)),
+        InputFormat::Tsv => {
+            let kc0: Vec<usize> = cli
+                .key_cols
+                .as_ref()
+                .map(|cols| cols.iter().filter(|&&c| c > 0).map(|&c| c - 1).collect())
+                .unwrap_or_default();
+            Ok(Arena::from_tsv(text, &kc0, cli.header))
+        }
+        InputFormat::Jsonl => Arena::from_jsonl(text, cli.name_field.as_deref(), cli.group_field.as_deref()),
     }
 }
 
@@ -230,5 +303,33 @@ mod tests {
         assert_eq!(parse_cli(&args(&["--theme", "catppuccin"])).unwrap().theme, ThemeName::Catppuccin);
         assert!(parse_cli(&args(&["--theme", "solarized"])).is_err());
         assert!(parse_cli(&args(&["--theme"])).is_err());
+    }
+
+    #[test]
+    fn tsv_and_jsonl_cli_and_parse_with() {
+        let c = parse_cli(&args(&["--input-format", "tsv", "--key-cols", "1,2", "--header"])).unwrap();
+        assert_eq!(c.input_format, InputFormat::Tsv);
+        assert_eq!(c.key_cols.as_deref(), Some(&[1usize, 2][..]));
+        assert!(c.header);
+        assert_eq!(parse_cli(&args(&["--key-cols", "1"])).unwrap_err().contains("仅用于"), true);
+        assert_eq!(parse_cli(&args(&["--input-format", "tsv", "--key-cols", "0"])).is_err(), true);
+        assert_eq!(parse_cli(&args(&["--input-format", "tsv", "--key-cols", "a"])).is_err(), true);
+        assert_eq!(parse_cli(&args(&["--input-format", "tsv", "--name-field", "x"])).is_err(), true);
+        assert_eq!(parse_cli(&args(&["--name-field", "app"])).is_err(), true);
+        assert_eq!(parse_cli(&args(&["--input-format", "jsonl", "--name-field", "app", "--group-field", "ns"])).is_ok(), true);
+
+        let t = parse_input_with(&c, b"ns\tpod\timg\nns1\tp1\tnginx\n").unwrap();
+        let ns = t.roots[0];
+        let pod = t.nodes[ns].children[0];
+        assert_eq!(format_output(&t, pod, OutputFormat::Path), "ns1/p1");
+        assert_eq!(format_output(&t, pod, OutputFormat::Name), "p1");
+        let raw_arr: serde_json::Value = serde_json::from_str(&format_output(&t, pod, OutputFormat::Json)).unwrap();
+        assert_eq!(raw_arr[2], serde_json::json!("nginx"));
+
+        let cj = parse_cli(&args(&["--input-format", "jsonl", "--name-field", "app"])).unwrap();
+        let a = parse_input_with(&cj, b"{\"app\":\"svc\",\"password\":\"p\"}\n").unwrap();
+        assert_eq!(format_output(&a, a.roots[0], OutputFormat::Name), "svc");
+        let raw_obj: serde_json::Value = serde_json::from_str(&format_output(&a, a.roots[0], OutputFormat::Json)).unwrap();
+        assert_eq!(raw_obj["password"], serde_json::json!("p"));
     }
 }

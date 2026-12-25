@@ -23,8 +23,13 @@ install -m 755 target/release/yaui ~/.local/bin/yaui
 Usage: cmd | yaui [OPTIONS]
 
 Options:
-  --input-format <json|paths>  Input format on stdin (default: json)
+  --input-format <json|jsonl|tsv|paths>
+                               Input format on stdin (default: json)
   --delimiter <char>           Path separator for paths mode (default: /)
+  --key-cols <1,2,...>         tsv only: 1-based columns forming hierarchy (default: col 1)
+  --header                     tsv only: first row is header names for card field labels
+  --name-field <key>           jsonl only: field used as item name (default name/title/id)
+  --group-field <key>          jsonl only: group items into dirs by this field's value
   -o, --output <json|id|name|path>
                                Format of selected node printed to stdout (default: json)
   --preview-cmd <cmd>          External preview command; receives node JSON on stdin
@@ -35,8 +40,12 @@ Options:
 
 | 参数 | 说明 |
 | --- | --- |
-| `--input-format <json\|paths>` | `stdin` 输入格式，默认 `json` |
+| `--input-format <json\|jsonl\|tsv\|paths>` | `stdin` 输入格式，默认 `json`；支持嵌套 JSON 树、逐行 JSON、TSV 表格、路径文本 |
 | `--delimiter <字符>` | `paths` 模式的路径分隔符，默认 `/`（取参数值的第一个字符） |
+| `--key-cols <1,2,...>` | 仅 `tsv`：指定作为目录层级的列号（**1 起始**，逗号分隔），默认第 1 列；其余列自动进右侧详情卡片 |
+| `--header` | 仅 `tsv`：首行作为表头，用非层级列的表头名作为详情卡片字段名（否则叫 `字段N`） |
+| `--name-field <键>` | 仅 `jsonl`：指定作为条目显示名的字段；未指定时依次尝试 `name`、`title`、`id`，都没有则用 `#行号` |
+| `--group-field <键>` | 仅 `jsonl`：按该字段的值把条目分组成顶层目录（值为空时归入 `未分组`） |
 | `-o` / `--output <json\|id\|name\|path>` | 选中退出时写到 `stdout` 的格式，默认 `json` |
 | `--preview-cmd <命令>` | 外部预览命令，通过 `/bin/sh -c <cmd>` 执行；仅对无自带预览的叶子节点生效 |
 | `--theme <名称>` | 配色主题：`gruvbox`（默认）、`tokyonight`、`onedark`、`catppuccin`（大小写不敏感） |
@@ -112,6 +121,41 @@ Options:
 
 - 不同行共享的前缀目录自动合并；完全相同的叶子路径去重；无分隔符的行直接成为根下的叶子（平铺列表）。
 - 叶子的 `name` 是最后一个路径段；节点的完整路径 `path` 始终用 `/` 拼接（例如 `--delimiter .` 时 `a.b.c` 的 `path` 为 `a/b/c`）。
+
+## TSV 表格输入（`--input-format tsv`）
+
+专为 `docker ps`、`kubectl get`、`ps` 等表格命令设计：**层级列自动拼成目录树，其余列自动生成分组详情卡片**，不需要写 JSON 转换脚本。列与列之间必须是制表符 `\t`（Tab）。同名叶子记录不去重，有多少行就保留多少条；列数少于最大层级列号的短行（如汇总尾行）会自动跳过。
+
+示例：
+
+```bash
+# docker ps 输出三列（名字、镜像、状态）：第 1 列作为名称，镜像与状态自动生成右侧卡片字段
+docker ps --format $'{{.Names}}\t{{.Image}}\t{{.Status}}' | yaui --input-format tsv -o name
+
+# kubectl 表格带表头：第 1 列命名空间、第 2 列 Pod 名作为两级目录，第 3 列状态作为卡片字段
+kubectl get pods -A -o custom-columns='NS:.metadata.namespace,POD:.metadata.name,STATUS:.status.phase' \
+  | yaui --input-format tsv --key-cols 1,2 --header -o path
+```
+
+- `-o path` 输出目录层级拼成的路径（用 `/` 连接，如 `default/nginx-pod`）；`-o name` 输出最后一个层级段（如 `nginx-pod`）。
+- `-o json` 输出该行**原始列组成的 JSON 数组**（如 `["default","nginx-pod","Running"]`），方便下游脚本按列处理。
+
+## 逐行 JSON 输入（`--input-format jsonl`）
+
+适合 `jq -c`、`gh api --paginate`、NDJSON 日志等**一行一个 JSON 对象**的源：
+
+- 默认依次从 `name`、`title`、`id` 键（或用 `--name-field` 指定）提取条目名；`children` 数组（如果有）同样会递归成目录树。
+- 非层级、非 `preview` 的普通字段自动变成右侧详情卡片的 `label / value`（数组用 `, ` 连接，嵌套对象压成一行 JSON）；字段名含 `password`/`token`/`secret`/`apikey` 时自动按敏感字段加掩码（`.` 可切明文）。
+- 加 `--group-field <键>` 可按字段值先分成顶层目录再浏览；同名叶子不去重。
+- 非空行若不是合法 JSON 对象，会在进入界面前报错退出（退出码 `2` 并提示行号）。
+- `-o json` **原样输出选中的原始 JSON 对象**（不是转换后的包装结构），管道下游可直接 `jq` 消费：
+
+```bash
+# 列出当前用户 GitHub 仓库 JSONL，按语言分组（示例），选中后原样输出该仓库 JSON
+gh repo list --limit 100 --json name,primaryLanguage,description \
+  | jq -c '.[] | . + {lang: (.primaryLanguage.name // "其他")}' \
+  | yaui --input-format jsonl --name-field name --group-field lang -o json | jq -r .name
+```
 
 ## 输出格式（`-o` / `--output`）
 

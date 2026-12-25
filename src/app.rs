@@ -6,6 +6,7 @@ use crate::preview::{
 };
 use crate::vim::{VimKey, VimMode, VimOutcome, VimState};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -51,6 +52,11 @@ pub struct App {
     preview_for_node: Option<usize>,
     g_pending: bool,
     last_click: Option<(u16, u16, Instant)>,
+    middle_cache: RefCell<Vec<usize>>,
+    middle_cache_key: RefCell<(Option<usize>, String)>,
+    middle_cache_valid: Cell<bool>,
+    pending_preview_due: Option<Instant>,
+    spinner_tick_accum: u8,
 }
 
 impl App {
@@ -96,6 +102,11 @@ impl App {
             preview_for_node: None,
             g_pending: false,
             last_click: None,
+            middle_cache: RefCell::new(Vec::new()),
+            middle_cache_key: RefCell::new((None, String::new())),
+            middle_cache_valid: Cell::new(false),
+            pending_preview_due: None,
+            spinner_tick_accum: 0,
         };
         app.refresh_preview();
         app
@@ -109,10 +120,33 @@ impl App {
         if self.result.is_some() { 0 } else { 130 }
     }
 
-    pub fn visible_middle(&self) -> Vec<usize> {
-        let children = self.arena.children_of(self.current_dir);
+    fn ensure_middle_cache(&self) {
         let query = self.filter_input.as_deref().unwrap_or(&self.filter_query);
-        self.arena.filter_indices(&children, query)
+        let key_ok = self.middle_cache_valid.get()
+            && self.middle_cache_key.borrow().0 == self.current_dir
+            && self.middle_cache_key.borrow().1.as_str() == query;
+        if !key_ok {
+            let children = self.arena.children_of(self.current_dir);
+            let filtered = self.arena.filter_indices(&children, query);
+            *self.middle_cache.borrow_mut() = filtered;
+            *self.middle_cache_key.borrow_mut() = (self.current_dir, query.to_string());
+            self.middle_cache_valid.set(true);
+        }
+    }
+
+    fn with_middle<R>(&self, f: impl FnOnce(&[usize]) -> R) -> R {
+        self.ensure_middle_cache();
+        let b = self.middle_cache.borrow();
+        f(&b)
+    }
+
+    pub fn middle_count(&self) -> usize {
+        self.with_middle(|s| s.len())
+    }
+
+    pub fn visible_middle(&self) -> Vec<usize> {
+        self.ensure_middle_cache();
+        self.middle_cache.borrow().clone()
     }
 
     pub fn visible_left(&self) -> (Vec<usize>, Option<usize>) {
@@ -123,8 +157,7 @@ impl App {
     }
 
     pub fn current_selected(&self) -> Option<usize> {
-        let vis = self.visible_middle();
-        vis.get(self.sel).copied()
+        self.with_middle(|s| s.get(self.sel).copied())
     }
 
     pub fn breadcrumb(&self) -> String {
@@ -135,7 +168,7 @@ impl App {
     }
 
     fn clamp_sel(&mut self) {
-        let len = self.visible_middle().len();
+        let len = self.middle_count();
         if len == 0 {
             self.sel = 0;
         } else if self.sel >= len {
@@ -148,6 +181,7 @@ impl App {
     }
 
     fn refresh_preview(&mut self) {
+        self.pending_preview_due = None;
         let target = self.current_selected();
         let node_changed = self.preview_for_node != target;
         self.preview_for_node = target;
@@ -206,21 +240,25 @@ impl App {
         self.vim.ensure_visible(self.preview_viewport);
     }
 
-    pub fn tick(&mut self) {
+    pub fn tick(&mut self) -> bool {
+        let mut changed = false;
         if self.preview_loading {
-            self.spinner_frame = (self.spinner_frame + 1) % 10;
+            self.spinner_tick_accum = self.spinner_tick_accum.saturating_add(1);
+            if self.spinner_tick_accum >= 4 {
+                self.spinner_tick_accum = 0;
+                self.spinner_frame = (self.spinner_frame + 1) % 10;
+                changed = true;
+            }
         }
         let results = match self.runner.as_mut() {
             Some(r) => r.poll(),
             None => Vec::new(),
         };
         for (seq, res) in results {
-            let Some((req_seq, idx)) = self.latest_req else {
-                continue;
-            };
-            if req_seq != seq {
+            if self.latest_req.map(|x| x.0) != Some(seq) {
                 continue;
             }
+            let idx = self.latest_req.map(|x| x.1).unwrap_or(0);
             let mut lines = match res {
                 Ok(text) => classify_text_lines(&text),
                 Err(msg) => vec![PreviewLine { display: msg, raw_value: None, kind: LineKind::Text }],
@@ -230,17 +268,51 @@ impl App {
             }
             self.external_cache.insert(idx, lines.clone());
             if self.current_selected() == Some(idx) && build_own_preview(&self.arena, idx, self.show_secrets).is_none() {
-                self.vim.line = self.vim.line.min(lines.len().saturating_sub(1));
                 self.preview_lines = lines;
                 self.preview_loading = false;
+                self.vim.line = self.vim.line.min(self.preview_lines.len().saturating_sub(1));
                 self.vim.ensure_visible(self.preview_viewport);
+                changed = true;
+            }
+        }
+        if let Some(due) = self.pending_preview_due {
+            if Instant::now() >= due {
+                self.pending_preview_due = None;
+                self.refresh_preview();
+                changed = true;
             }
         }
         if let Some((_, since)) = &self.status_msg {
             if since.elapsed() >= Duration::from_secs(3) {
                 self.status_msg = None;
+                changed = true;
             }
         }
+        changed
+    }
+
+    pub fn next_poll_timeout(&self) -> Option<Duration> {
+        let mut min_wait: Option<Duration> = None;
+        let mut consider = |d: Duration| {
+            min_wait = Some(match min_wait {
+                Some(cur) if cur < d => cur,
+                _ => d,
+            });
+        };
+        if self.preview_loading {
+            consider(Duration::from_millis(20));
+        }
+        if self.runner.as_ref().map(|r| r.has_active_or_pending()).unwrap_or(false) {
+            consider(Duration::from_millis(15));
+        }
+        let now = Instant::now();
+        if let Some(due) = self.pending_preview_due {
+            consider(due.saturating_duration_since(now).max(Duration::from_millis(1)));
+        }
+        if let Some((_, since)) = &self.status_msg {
+            consider(Duration::from_secs(3).saturating_sub(since.elapsed()).max(Duration::from_millis(1)));
+        }
+        min_wait
     }
 
     fn handle_yank(&mut self, text: String, label: String) {
@@ -321,14 +393,14 @@ impl App {
                         s.pop();
                     }
                     self.sel = 0;
-                    self.refresh_preview();
+                    self.pending_preview_due = Some(Instant::now() + Duration::from_millis(25));
                 }
                 KeyCode::Char(c) => {
                     if let Some(s) = self.filter_input.as_mut() {
                         s.push(c);
                     }
                     self.sel = 0;
-                    self.refresh_preview();
+                    self.pending_preview_due = Some(Instant::now() + Duration::from_millis(25));
                 }
                 _ => {}
             }
@@ -377,7 +449,7 @@ impl App {
             return;
         }
 
-        let mid_len = self.visible_middle().len();
+        let mid_len = self.middle_count();
         match key.code {
             KeyCode::Char('j') | KeyCode::Down => {
                 if mid_len > 0 && self.sel < mid_len - 1 {
@@ -477,7 +549,7 @@ impl App {
                 if !self.full_preview && m.column >= right_x {
                     self.vim.move_lines_by(3, &self.preview_lines, self.preview_viewport);
                 } else {
-                    let len = self.visible_middle().len();
+                    let len = self.middle_count();
                     if len > 0 {
                         self.sel = (self.sel + 3).min(len - 1);
                         self.refresh_preview();
@@ -694,5 +766,33 @@ mod tests {
         assert!(!app.full_preview);
         app.handle_key(key('F'));
         assert!(app.full_preview);
+    }
+
+    #[test]
+    fn middle_cache_reused_on_cursor_move_and_debounce_preview() {
+        let items: Vec<serde_json::Value> = (0..1000)
+            .map(|i| serde_json::json!({"id": format!("i{}", i), "name": format!("item-{:04}", i)}))
+            .collect();
+        let (mut app, _) = make_app(serde_json::Value::Array(items), OutputFormat::Name);
+        crate::model::reset_filter_runs();
+        assert_eq!(app.middle_count(), 1000);
+        let runs_after_first = crate::model::filter_runs();
+        for _ in 0..20 {
+            app.handle_key(key('j'));
+            assert!(app.current_selected().is_some());
+        }
+        let runs_after_moves = crate::model::filter_runs();
+        assert_eq!(runs_after_first, runs_after_moves, "cursor moves must not re-run filter_indices");
+
+        // Filter input debounces preview rebuild (~25ms) while updating list immediately
+        let prev_before = app.preview_lines.clone();
+        app.handle_key(key('f'));
+        app.handle_key(key('0'));
+        assert_eq!(app.visible_middle().len(), 1000); // only index 0 has? all items have 0 except none? item-0000.. item-0999 all contain 0 -> 1000
+        assert!(app.next_poll_timeout().is_some());
+        std::thread::sleep(Duration::from_millis(35));
+        assert!(app.tick(), "due preview refresh should mark dirty");
+        assert!(app.next_poll_timeout().is_none(), "idle after timers fire should block indefinitely (0 CPU)");
+        let _ = prev_before;
     }
 }

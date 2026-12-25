@@ -24,6 +24,7 @@ pub enum PreviewSpec {
 pub struct Node {
     pub id: Option<String>,
     pub name: String,
+    lower_name: String,
     pub parent: Option<usize>,
     pub children: Vec<usize>,
     pub is_dir: bool,
@@ -104,9 +105,11 @@ fn add_json_node(
     };
 
     let idx = out.len();
+    let lower_name = name.to_lowercase();
     out.push(Node {
         id,
         name,
+        lower_name,
         parent,
         children: Vec::new(),
         is_dir,
@@ -166,6 +169,7 @@ impl Arena {
                     arena.nodes.push(Node {
                         id: None,
                         name: seg.to_string(),
+                        lower_name: seg.to_lowercase(),
                         parent,
                         children: Vec::new(),
                         is_dir: true,
@@ -193,6 +197,7 @@ impl Arena {
                 arena.nodes.push(Node {
                     id: None,
                     name: leaf_name.to_string(),
+                    lower_name: leaf_name.to_lowercase(),
                     parent,
                     children: Vec::new(),
                     is_dir: false,
@@ -222,13 +227,19 @@ impl Arena {
     }
 
     pub fn filter_indices(&self, indices: &[usize], query: &str) -> Vec<usize> {
+        #[cfg(test)]
+        FILTER_RUNS.with(|c| c.set(c.get() + 1));
         if query.is_empty() {
             return indices.to_vec();
         }
+        let q: Vec<char> = query.chars().flat_map(|c| c.to_lowercase()).collect();
         indices
             .iter()
             .copied()
-            .filter(|&i| matches_subseq(query, &self.nodes[i].name))
+            .filter(|&i| {
+                let mut ti = self.nodes[i].lower_name.chars();
+                q.iter().all(|&qc| ti.any(|tc| tc == qc))
+            })
             .collect()
     }
 
@@ -240,17 +251,25 @@ impl Arena {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static FILTER_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub fn reset_filter_runs() {
+    FILTER_RUNS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub fn filter_runs() -> usize {
+    FILTER_RUNS.with(|c| c.get())
+}
+
 pub fn matches_subseq(query: &str, target: &str) -> bool {
-    let mut t_chars = target.to_lowercase().chars().collect::<Vec<_>>().into_iter();
-    for qc in query.to_lowercase().chars() {
-        let mut found = false;
-        for tc in t_chars.by_ref() {
-            if tc == qc {
-                found = true;
-                break;
-            }
-        }
-        if !found {
+    let mut t_chars = target.chars().flat_map(|c| c.to_lowercase());
+    for qc in query.chars().flat_map(|c| c.to_lowercase()) {
+        if !t_chars.any(|tc| tc == qc) {
             return false;
         }
     }

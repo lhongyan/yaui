@@ -762,7 +762,7 @@ fn draw_status_bar(f: &mut Frame, area: Rect, app: &App, pal: &Palette) {
         };
         (m.clone(), color)
     } else {
-        (format!("{} 项", app.visible_middle().len()), pal.gray)
+        (format!("{} 项", app.middle_count()), pal.gray)
     };
 
     let used = spans_width(&spans);

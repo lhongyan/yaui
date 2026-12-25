@@ -2,7 +2,6 @@ use crossterm::event::{self, Event};
 use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::process::ExitCode;
-use std::time::Duration;
 use yaziui::app::App;
 use yaziui::clipboard::copy_text;
 use yaziui::input::{parse_cli, parse_input, HELP_TEXT};
@@ -72,23 +71,62 @@ fn run() -> u8 {
         let mut app = App::new(arena, cli.preview_cmd, cli.output_format, Box::new(copy_text));
         app.theme = cli.theme;
         app.no_icons = cli.no_icons;
+        let mut need_draw = true;
         loop {
-            app.tick();
-            if session.terminal.draw(|f| yaziui::ui::render(f, &mut app)).is_err() {
+            if app.should_quit {
                 break;
+            }
+            if app.tick() {
+                need_draw = true;
+            }
+            if need_draw {
+                if session.terminal.draw(|f| yaziui::ui::render(f, &mut app)).is_err() {
+                    break;
+                }
+                need_draw = false;
             }
             if app.should_quit {
                 break;
             }
-            match event::poll(Duration::from_millis(20)) {
-                Ok(true) => match event::read() {
-                    Ok(Event::Key(k)) => app.handle_key(k),
-                    Ok(Event::Mouse(m)) => app.handle_mouse(m),
+            match app.next_poll_timeout() {
+                None => match event::read() {
+                    Ok(Event::Key(k)) => {
+                        app.handle_key(k);
+                        need_draw = true;
+                    }
+                    Ok(Event::Mouse(m)) => {
+                        app.handle_mouse(m);
+                        need_draw = true;
+                    }
+                    Ok(Event::Resize(_, _)) => {
+                        need_draw = true;
+                    }
                     Ok(_) => {}
                     Err(_) => break,
                 },
-                Ok(false) => {}
+                Some(timeout) => match event::poll(timeout) {
+                Ok(true) => match event::read() {
+                    Ok(Event::Key(k)) => {
+                        app.handle_key(k);
+                        need_draw = true;
+                    }
+                    Ok(Event::Mouse(m)) => {
+                        app.handle_mouse(m);
+                        need_draw = true;
+                    }
+                    Ok(Event::Resize(_, _)) => {
+                        need_draw = true;
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                },
+                Ok(false) => {
+                    if app.tick() {
+                        need_draw = true;
+                    }
+                }
                 Err(_) => break,
+                },
             }
         }
         (app.result_string(), app.exit_code())

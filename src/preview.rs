@@ -265,33 +265,71 @@ impl PreviewRunner {
                 }
                 let _ = child.kill();
             };
-            if let Some(mut stdin) = child.stdin.take() {
-                use std::io::Write;
-                let _ = stdin.write_all(json.as_bytes());
+            use std::io::Write;
+            let mut stdin = child.stdin.take();
+            #[cfg(unix)]
+            if let Some(s) = &stdin {
+                use std::os::unix::io::AsRawFd;
+                let fd = s.as_raw_fd();
+                unsafe {
+                    let flags = libc::fcntl(fd, libc::F_GETFL);
+                    if flags >= 0 {
+                        let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                    }
+                }
             }
+            let bytes = json.as_bytes();
+            let mut written = 0usize;
             let start = Instant::now();
             loop {
                 if cancel_thread.load(Ordering::Relaxed) {
+                    drop(stdin.take());
                     kill_child(&mut child);
                     let _ = child.wait();
                     return;
                 }
                 match child.try_wait() {
-                    Ok(Some(_)) => break,
+                    Ok(Some(_)) => {
+                        drop(stdin.take());
+                        break;
+                    }
                     Ok(None) => {
                         if start.elapsed() >= timeout {
+                            drop(stdin.take());
                             kill_child(&mut child);
                             let _ = child.wait_with_output();
                             let _ = tx.send(Err("预览命令超时".to_string()));
                             return;
                         }
-                        std::thread::sleep(Duration::from_millis(15));
                     }
                     Err(e) => {
+                        drop(stdin.take());
+                        kill_child(&mut child);
+                        let _ = child.wait();
                         let _ = tx.send(Err(format!("预览命令状态查询失败: {}", e)));
                         return;
                     }
                 }
+
+                if let Some(s) = stdin.as_mut() {
+                    if written < bytes.len() {
+                        match s.write(&bytes[written..]) {
+                            Ok(0) => drop(stdin.take()),
+                            Ok(n) => {
+                                written += n;
+                                if written >= bytes.len() {
+                                    drop(stdin.take());
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                            Err(_) => drop(stdin.take()),
+                        }
+                    } else {
+                        drop(stdin.take());
+                    }
+                }
+
+                std::thread::sleep(Duration::from_millis(10));
             }
             match child.wait_with_output() {
                 Ok(out) if out.status.success() => {
@@ -467,5 +505,41 @@ mod tests {
         let err = res.expect("timeout did not produce result in 2s").unwrap_err();
         assert!(err.contains("超时"));
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn runner_large_stdin_to_nonreading_child_times_out_cleanly() {
+        let mut r = PreviewRunner::with_timeouts("sleep 5".into(), Duration::from_millis(5), Duration::from_millis(300));
+        r.request(9, "x".repeat(256 * 1024));
+        let start = Instant::now();
+        let mut res = None;
+        while start.elapsed() < Duration::from_secs(2) {
+            for (seq, v) in r.poll() {
+                if seq == 9 { res = Some(v); }
+            }
+            if res.is_some() { break; }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let err = res.expect("large stdin timeout did not produce result in 2s").unwrap_err();
+        assert!(err.contains("超时"));
+        assert!(start.elapsed() < Duration::from_millis(1500));
+        let drop_start = Instant::now();
+        drop(r);
+        assert!(drop_start.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn runner_large_stdin_cancel_cleans_up_quickly() {
+        let mut r = PreviewRunner::with_timeouts("sleep 5".into(), Duration::from_millis(5), Duration::from_secs(5));
+        r.request(10, "x".repeat(256 * 1024));
+        std::thread::sleep(Duration::from_millis(30));
+        let _ = r.poll();
+        std::thread::sleep(Duration::from_millis(20));
+        r.cancel_all();
+        assert!(!r.has_active_or_pending());
+        let start = Instant::now();
+        drop(r);
+        assert!(start.elapsed() < Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(50));
     }
 }

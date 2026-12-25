@@ -476,7 +476,7 @@ impl App {
                 } else if !self.full_preview {
                     self.focus = Focus::List;
                     if m.column >= left_x && m.row >= 1 {
-                        let idx = (m.row - 1) as usize + self.mid_scroll;
+                        let idx = (m.row.saturating_sub(2)) as usize + self.mid_scroll;
                         if idx < self.visible_middle().len() {
                             self.sel = idx;
                             self.refresh_preview();

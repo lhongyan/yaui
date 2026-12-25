@@ -36,7 +36,7 @@ struct Spawned {
 
 fn spawn_pty(input: &[u8], args: &[&str]) -> Spawned {
     let unique = format!(
-        "yaziui-pty-{}-{}-{}",
+        "yaui-pty-{}-{}-{}",
         std::process::id(),
         NEXT_ID.fetch_add(1, Ordering::Relaxed),
         std::time::SystemTime::now()
@@ -86,7 +86,7 @@ fn spawn_pty(input: &[u8], args: &[&str]) -> Spawned {
     let slave_addr = slave_cstr.as_ptr() as usize;
 
     let orig_path = std::env::var("PATH").unwrap_or_default();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_yaziui"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_yaui"));
     cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -117,7 +117,7 @@ fn spawn_pty(input: &[u8], args: &[&str]) -> Spawned {
         });
     }
 
-    let mut child = cmd.spawn().expect("spawn yaziui failed");
+    let mut child = cmd.spawn().expect("spawn yaui failed");
     unsafe {
         libc::close(slave);
     }
@@ -175,7 +175,7 @@ fn wait_exit(s: &mut Spawned, timeout_ms: u64) -> (std::process::ExitStatus, Str
             return (st, out, err);
         }
         if start.elapsed() > Duration::from_millis(timeout_ms) {
-            panic!("yaziui did not exit within {}ms", timeout_ms);
+            panic!("yaui did not exit within {}ms", timeout_ms);
         }
         std::thread::sleep(Duration::from_millis(20));
     }

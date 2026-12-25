@@ -48,9 +48,9 @@ impl Default for Cli {
 }
 
 pub const HELP_TEXT: &str = "\
-yaziui - yazi-style hierarchical TUI selector
+yaui - yazi-style hierarchical TUI selector
 
-Usage: cmd | yaziui [OPTIONS]
+Usage: cmd | yaui [OPTIONS]
 
 Options:
   --input-format <json|paths>  Input format on stdin (default: json)

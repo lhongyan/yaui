@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Convert a Bitwarden vault (`bw list items` + folders) into a yaziui tree JSON."""
+"""Convert a Bitwarden vault (`bw list items` + folders) into a yaui tree JSON."""
 import json
 import subprocess
 import sys

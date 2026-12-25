@@ -1,5 +1,5 @@
 [package]
-name = "yaziui"
+name = "yaui"
 version = "0.1.0"
 edition = "2021"
 description = "Yazi-inspired hierarchical TUI selector with vim-mode preview"

@@ -1,11 +1,11 @@
-# yaziui 设计文档
+# yaui 设计文档
 
 日期：2026-12-25
 状态：已确认设计定稿
 
 ## 1. 定位与目标
 
-`yaziui` 是一个通用、独立的终端三栏（Miller Columns）层级浏览与选择器，交互形式参考 `yazi` 与用户自研的 `flowus`。它本身不绑定密码、笔记等任何具体业务：外部程序把「类似目录结构的树数据」通过管道传给 `yaziui`，`yaziui` 负责三栏浏览、右侧预览（支持 vim 普通/可视模式复制）和最终选中结果输出。
+`yaui` 是一个通用、独立的终端三栏（Miller Columns）层级浏览与选择器，交互形式参考 `yazi` 与用户自研的 `flowus`。它本身不绑定密码、笔记等任何具体业务：外部程序把「类似目录结构的树数据」通过管道传给 `yaui`，`yaui` 负责三栏浏览、右侧预览（支持 vim 普通/可视模式复制）和最终选中结果输出。
 
 核心原则：
 
@@ -24,12 +24,12 @@
 
 - 语言与库：Rust（edition 2021），`ratatui = "0.29.0"`、`crossterm = "0.28.1"`、`serde`（derive）、`serde_json`、`unicode-width = "0.2"`、`libc`（仅 Unix `dup2` 重定向 stdin 使用）。
 - 剪贴板复制：通过外部系统命令实现，不引 C 库依赖。依次检测：`pbcopy`（macOS）→ `wl-copy`（存在 `WAYLAND_DISPLAY` 且可执行）→ `xclip -selection clipboard`（`DISPLAY` 存在且可执行）→ `xsel -ib`。找不到命令时底部状态栏提示复制失败原因。
-- 本地源码目录：`~/Apps/yaziui`，独立 git 仓库（`main` 分支），后续可推送 GitHub 公开仓库 `lhongyan/yaziui`。
+- 本地源码目录：`~/Apps/yaui`，独立 git 仓库（`main` 分支），后续可推送 GitHub 公开仓库 `lhongyan/yaui`。
 - release profile：`opt-level = 2`、`lto = "thin"`、`strip = true`（与 `flowus` 一致）。
 
 ## 3. 命令行接口
 
-程序名：`yaziui`
+程序名：`yaui`
 
 | 参数 | 说明 |
 | --- | --- |
@@ -201,21 +201,21 @@ yank 反馈：复制成功后底部状态栏显示短暂提示（3 秒后自动�
   - 光标变化后 **60ms** 才启动新命令（防抖期内再次移动则重置计时）。
   - 新命令启动前杀死上一次仍在运行的外部预览子进程（`child.kill()` 并回收），并为每次请求分配递增序号，晚到的旧结果直接丢弃。
   - 单次外部命令超时 **5 秒**强制杀死，预览区显示 `[预览命令超时]`；非零退出码在预览区显示退出码与 stderr 前 2000 字符。
-  - 外部命令工作目录为启动 `yaziui` 时的当前工作目录。
+  - 外部命令工作目录为启动 `yaui` 时的当前工作目录。
 
 ## 9. 管道模式下的终端 I/O 分离
 
-为支持 `cmd | yaziui | consumer`：
+为支持 `cmd | yaui | consumer`：
 
 1. 启动后先解析 CLI 参数；若进入 TUI（非 `--help`），先把 stdin 完整读到 EOF 并解析数据。
 2. Unix 下打开 `/dev/tty`（读写），用 `libc::dup2` 将 tty 的 fd 复制到标准输入 fd `0`；crossterm 事件读取随后即从 tty 读取键盘输入。
 3. ratatui 的 `CrosstermBackend` 写到 `/dev/tty` 打开的独立 `File` 句柄（而不是 `stdout`），`stdout` 始终保持给用户输出最终结果。
 4. 进入 alternate screen、raw mode、隐藏光标；退出时（包括 panic hook 与正常返回/错误路径）恢复光标、离开 alternate screen、关闭 raw mode，最后才把选中结果 `writeln!` 到 `stdout` 并 flush。
-5. 若 stdin 是 tty（未通过管道传数据）且未提供任何文件参数，首版不支持交互式空 stdin 输入，报错退出码 `2` 并提示用 `cmd | yaziui` 方式运行（YAGNI：不单独做文件参数读取，stdin 或管道文件重定向 `< file.json` 均可，文件重定向时 stdin 也是普通文件非 tty，可读完后 `dup2` tty，因此文件重定向同样可用）。
+5. 若 stdin 是 tty（未通过管道传数据）且未提供任何文件参数，首版不支持交互式空 stdin 输入，报错退出码 `2` 并提示用 `cmd | yaui` 方式运行（YAGNI：不单独做文件参数读取，stdin 或管道文件重定向 `< file.json` 均可，文件重定向时 stdin 也是普通文件非 tty，可读完后 `dup2` tty，因此文件重定向同样可用）。
 
 ## 10. 模块划分
 
-源码位于 `~/Apps/yaziui/src/`，保持各模块单一职责：
+源码位于 `~/Apps/yaui/src/`，保持各模块单一职责：
 
 | 文件 | 职责 |
 | --- | --- |
@@ -251,18 +251,18 @@ yank 反馈：复制成功后底部状态栏显示短暂提示（3 秒后自动�
      - `/` 与 `n/N` 搜索（含跨行后环绕、整篇无匹配不移动光标并提示的行为）。
    - `input.rs`：CLI 参数组合解析、错误退出码映射。
 2. **渲染快照测试（ratatui `TestBackend`）**：构造包含空目录、嵌套目录、带 `sections` 和 `secret` 字段叶子的数据，验证三栏列宽比例、面包屑、掩码字符显示、可视高亮不 panic。
-3. **集成测试（PTY）**：使用 Rust 测试或 Python `pty` 子进程跑编译后的 `yaziui`：stdin 管道喂入 JSON 树，模拟键盘发送 `j`、叶子 `l` 聚焦预览、`yy`（配合临时 PATH 中的假 `xclip` 接收剪贴板内容并落临时测试文件供断言）以及 `Enter` 输出选中节点，断言 stdout 只有结果 JSON、退出码为 `0`，终端转义序列正常恢复。
+3. **集成测试（PTY）**：使用 Rust 测试或 Python `pty` 子进程跑编译后的 `yaui`：stdin 管道喂入 JSON 树，模拟键盘发送 `j`、叶子 `l` 聚焦预览、`yy`（配合临时 PATH 中的假 `xclip` 接收剪贴板内容并落临时测试文件供断言）以及 `Enter` 输出选中节点，断言 stdout 只有结果 JSON、退出码为 `0`，终端转义序列正常恢复。
 4. **端到端实测**：编译后用 Bitwarden 示例适配脚本拉取真实 `bw` 数据，人工/半自动验证三栏浏览、`10908` 过滤、右栏卡片与 vim yank 行为（测试中不打印真实密码明文）。
 
 ## 13. 随附示例脚本（`examples/`）
 
 1. `examples/bitwarden.py`（Python 3 标准库，无第三方依赖）：
    - 读取 stdin 或直接调用 `bw list items` + `bw list folders`（默认直接调 `bw`，复用当前会话环境）；
-   - 转成 `yaziui` `json` 树：顶层按文件夹名称建目录节点（无文件夹归入 `无文件夹` 目录），条目为叶子节点，`id` 设为 Bitwarden item id，`name` 为条目 `name`；
+   - 转成 `yaui` `json` 树：顶层按文件夹名称建目录节点（无文件夹归入 `无文件夹` 目录），条目为叶子节点，`id` 设为 Bitwarden item id，`name` 为条目 `name`；
    - `preview.sections` 包含：`登录凭据`（`用户名`、`密码`（`secret: true`）、`网址` 各非空时列出）、`备注`（非空时作为 `备注` 分组的文本字段，value 为完整备注）、`自定义字段`（映射 `fields`：`type == 1` 标记 `secret: true`，其余原值；boolean 转 `true/false`）；TOTP 非空时在 `登录凭据` 下加一条说明字段（不在预览内直接生成动态码以避免每行调 `bw`，由适配器输出后脚本处理或首版不支持从预览直接生成 TOTP——**明确首版示例脚本不提供 TOTP 预览值，README 说明如需复制 TOTP 可在选中后由外层脚本执行 `bw get totp <id>`**）。
-   - 输出到 stdout 供管道给 `yaziui`。
-2. `examples/bw-copy.sh`（bash 包装示例）：演示完整工作流——`bitwarden.py | yaziui -o id` 拿到选中的 Bitwarden item id，然后在外层小菜单（`fzf` 或再次调用 `yaziui --input-format json`）让用户选 `密码/用户名/TOTP/网址` 并复制到剪贴板，说明「yaziui 纯选择器 + 外层脚本决定动作」的标准用法。
-3. README.md：安装（`cargo build --release` 复制到 `~/.local/bin/yaziui`）、CLI 参数、键位表、两种输入模式 JSON schema 说明、与 Git/fd/pass/kubectl 的一行管道示例、Bitwarden 接入教程、与 `flowus` 的关系说明。
+   - 输出到 stdout 供管道给 `yaui`。
+2. `examples/bw-copy.sh`（bash 包装示例）：演示完整工作流——`bitwarden.py | yaui -o id` 拿到选中的 Bitwarden item id，然后在外层小菜单（`fzf` 或再次调用 `yaui --input-format json`）让用户选 `密码/用户名/TOTP/网址` 并复制到剪贴板，说明「yaui 纯选择器 + 外层脚本决定动作」的标准用法。
+3. README.md：安装（`cargo build --release` 复制到 `~/.local/bin/yaui`）、CLI 参数、键位表、两种输入模式 JSON schema 说明、与 Git/fd/pass/kubectl 的一行管道示例、Bitwarden 接入教程、与 `flowus` 的关系说明。
 
 ## 14. 已明确不做的后续可选项（记录备查）
 

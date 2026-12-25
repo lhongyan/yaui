@@ -90,7 +90,7 @@ mod tests {
 
     #[test]
     fn copy_with_argv_writes_exact_bytes_to_stdin() {
-        let dir = std::env::temp_dir().join(format!("yaziui-clip-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("yaui-clip-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let out_file = dir.join("out.txt");
         let script = format!("cat > '{}'", out_file.display());

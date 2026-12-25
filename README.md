@@ -1,10 +1,10 @@
-# yaziui
+# yaui
 
-`yaziui` 是一个通用的、yazi 风格 Miller 三栏层级选择器，内置带 vim 键位的预览栏（预览交互参考 flowus）。它从 `stdin` 读取树或路径数据，把界面渲染到 `/dev/tty`，选中后只把结果写到 `stdout`，因此可以安全地嵌在 shell 管道里。
+`yaui` 是一个通用的、yazi 风格 Miller 三栏层级选择器，内置带 vim 键位的预览栏（预览交互参考 flowus）。它从 `stdin` 读取树或路径数据，把界面渲染到 `/dev/tty`，选中后只把结果写到 `stdout`，因此可以安全地嵌在 shell 管道里。
 
 它是一个**纯只读选择器**：本身不修改任何业务数据，选中什么、选中后做什么完全由外层命令决定。灵感来自 [yazi](https://github.com/sxyazi/yazi) 和 flowus 的预览交互。
 
-仓库地址：<https://github.com/lhongyan/yaziui>
+仓库地址：<https://github.com/lhongyan/yaui>
 
 ## 构建与安装
 
@@ -12,15 +12,15 @@
 
 ```bash
 cargo build --release
-install -m 755 target/release/yaziui ~/.local/bin/yaziui
+install -m 755 target/release/yaui ~/.local/bin/yaui
 ```
 
-确保 `~/.local/bin` 在你的 `PATH` 中，然后运行 `yaziui --help` 验证。
+确保 `~/.local/bin` 在你的 `PATH` 中，然后运行 `yaui --help` 验证。
 
 ## 命令行参数与退出码
 
 ```text
-Usage: cmd | yaziui [OPTIONS]
+Usage: cmd | yaui [OPTIONS]
 
 Options:
   --input-format <json|paths>  Input format on stdin (default: json)
@@ -133,7 +133,7 @@ Options:
 ## 外部预览 `--preview-cmd`
 
 - 触发条件：高亮**叶子**节点且没有生效的自带 `preview`（目录节点始终显示子项列表；自带 `sections` / `text` 优先）。若提供了 `--preview-cmd` 但该节点已有自带预览，不会调用外部命令。
-- 调用方式：`/bin/sh -c '<preview-cmd>'`，工作目录为启动 `yaziui` 时的当前目录。
+- 调用方式：`/bin/sh -c '<preview-cmd>'`，工作目录为启动 `yaui` 时的当前目录。
 - 标准输入：写入单行节点 JSON 并关闭 stdin；在原节点 JSON 基础上覆盖/补充 `"name"` 与 `"path"`（完整路径），因此可以直接用 `jq -r .path` 提取路径。
 - 标准输出：作为预览文本渲染（自动识别代码围栏、标题、列表项），与自带预览一样支持全部 vim 预览键位。
 - 防抖与并发：光标变化后 **60ms** 防抖才启动命令；启动新命令前会取消并杀掉旧的预览进程组，晚到的旧结果直接丢弃。
@@ -195,33 +195,33 @@ Options:
 
 ## 管道使用示例
 
-以下命令均可直接复制到终端运行（需要先构建并安装，或把 `yaziui` 替换为 `./target/release/yaziui`）：
+以下命令均可直接复制到终端运行（需要先构建并安装，或把 `yaui` 替换为 `./target/release/yaui`）：
 
 Git 分支选择（`paths` 模式下带 `/` 的分支名会按 `/` 分层展示；`-o name` 输出末段名，想拿完整分支名改用 `-o path`）：
 
 ```bash
-git branch --format='%(refname:short)' | yaziui --input-format paths -o name
+git branch --format='%(refname:short)' | yaui --input-format paths -o name
 ```
 
 `fd` 找文件 + 外部 `sed` 预览（预览只截取前 200 行；若安装了 `bat` 可换成 `bat --color=always`）：
 
 ```bash
-fd -t f | yaziui --input-format paths --preview-cmd 'jq -r .path | xargs -r sed -n "1,200p"' -o path
+fd -t f | yaui --input-format paths --preview-cmd 'jq -r .path | xargs -r sed -n "1,200p"' -o path
 # 安装 bat 时的替代写法（行数不限于 200 行）：
-# fd -t f | yaziui --input-format paths --preview-cmd 'jq -r .path | xargs -r bat --color=always --style=plain' -o path
+# fd -t f | yaui --input-format paths --preview-cmd 'jq -r .path | xargs -r bat --color=always --style=plain' -o path
 ```
 
 `pass` 密码库条目路径选择（`-o name` 输出末段名；若条目有子目录前缀、想拿完整条目路径，把 `-o name` 换成 `-o path`）：
 
 ```bash
-find ~/.password-store -name '*.gpg' | sed 's|.*\.password-store/||; s|\.gpg$||' | yaziui --input-format paths -o name
+find ~/.password-store -name '*.gpg' | sed 's|.*\.password-store/||; s|\.gpg$||' | yaui --input-format paths -o name
 ```
 
 ## Bitwarden 用法
 
-随仓库提供两个示例（位于 `examples/`，可用 `YAZIUI_BIN` 环境变量指定 `yaziui` 路径）：
+随仓库提供两个示例（位于 `examples/`，可用 `YAUI_BIN` 环境变量指定 `yaui` 路径）：
 
-- `examples/bitwarden.py`：把 `bw list items` 与 `bw list folders` 转成 `yaziui` 的树形 JSON。按文件夹分组（无文件夹归入「无文件夹」），条目卡片包含「登录凭据」（用户名、密码、网址、TOTP 提示）、「备注」「自定义字段」，密码与 `type == 1`（隐藏）的自定义字段标记 `secret: true` 默认掩码显示。支持 `--from-stdin` 从标准输入读 `{"items": [...], "folders": [...]}` 做离线转换。
+- `examples/bitwarden.py`：把 `bw list items` 与 `bw list folders` 转成 `yaui` 的树形 JSON。按文件夹分组（无文件夹归入「无文件夹」），条目卡片包含「登录凭据」（用户名、密码、网址、TOTP 提示）、「备注」「自定义字段」，密码与 `type == 1`（隐藏）的自定义字段标记 `secret: true` 默认掩码显示。支持 `--from-stdin` 从标准输入读 `{"items": [...], "folders": [...]}` 做离线转换。
 - `examples/bw-copy.sh`：两步交互选择并复制指定字段。
 
 ### 方式 A：一步选条目
@@ -229,13 +229,13 @@ find ~/.password-store -name '*.gpg' | sed 's|.*\.password-store/||; s|\.gpg$||'
 要求当前 shell 中 `bw` 已解锁（若 `bw status` 显示 `locked`，先执行 `export BW_SESSION=$(bw unlock --raw)`；如需刷新保险库先跑 `bw sync`）：
 
 ```bash
-python3 examples/bitwarden.py | yaziui -o id
+python3 examples/bitwarden.py | yaui -o id
 ```
 
 选中条目后 `stdout` 输出条目 `id`（即 Bitwarden item id）。例如把密码直接送入剪贴板而不打印到终端（macOS 可把 `xclip -selection clipboard` 换成 `pbcopy`；想交互选择字段推荐直接用方式 B）：
 
 ```bash
-item_id="$(python3 examples/bitwarden.py | yaziui -o id)" && [ -n "$item_id" ] && bw get password "$item_id" | xclip -selection clipboard
+item_id="$(python3 examples/bitwarden.py | yaui -o id)" && [ -n "$item_id" ] && bw get password "$item_id" | xclip -selection clipboard
 ```
 
 ### 方式 B：两步选条目 + 选字段复制
@@ -244,12 +244,12 @@ item_id="$(python3 examples/bitwarden.py | yaziui -o id)" && [ -n "$item_id" ] &
 bash examples/bw-copy.sh
 ```
 
-流程：先检查 `bw status`（若 `locked` 会调用 `bw unlock --raw` 获取会话，未登录则报错退出）→ 第一步用 `yaziui` 选条目 → 第二步列出该条目实际存在的字段（`密码` / `用户名` / `TOTP 动态码` / `网址` / `备注`）再用一次 `yaziui` 选择 → 用 `bw get password|username|totp`（网址、备注从 JSON 提取）取值并复制到剪贴板（优先 `pbcopy`；设置 `WAYLAND_DISPLAY` 时其次 `wl-copy`；设置 `DISPLAY` 时其次 `xclip -selection clipboard`、`xsel -ib`）。找不到剪贴板命令时向 `stderr` 输出固定错误提示并以退出码 `1` 结束，不会把字段值打印到 `stdout` 或终端。按 `Esc`/`q` 取消某一步会直接结束且不复制。
+流程：先检查 `bw status`（若 `locked` 会调用 `bw unlock --raw` 获取会话，未登录则报错退出）→ 第一步用 `yaui` 选条目 → 第二步列出该条目实际存在的字段（`密码` / `用户名` / `TOTP 动态码` / `网址` / `备注`）再用一次 `yaui` 选择 → 用 `bw get password|username|totp`（网址、备注从 JSON 提取）取值并复制到剪贴板（优先 `pbcopy`；设置 `WAYLAND_DISPLAY` 时其次 `wl-copy`；设置 `DISPLAY` 时其次 `xclip -selection clipboard`、`xsel -ib`）。找不到剪贴板命令时向 `stderr` 输出固定错误提示并以退出码 `1` 结束，不会把字段值打印到 `stdout` 或终端。按 `Esc`/`q` 取消某一步会直接结束且不复制。
 
 也可以给脚本起个别名（示例，不加进任何自动配置）：
 
 ```bash
-alias bwp='bash ~/Apps/yaziui/examples/bw-copy.sh'
+alias bwp='bash ~/Apps/yaui/examples/bw-copy.sh'
 ```
 
 ## 测试
@@ -264,4 +264,4 @@ python3 tests/test_bitwarden_example.py -v
 
 ## License
 
-仓库暂未附带 `LICENSE` 文件（未指定开源许可证）。仓库地址：<https://github.com/lhongyan/yaziui>
+仓库暂未附带 `LICENSE` 文件（未指定开源许可证）。仓库地址：<https://github.com/lhongyan/yaui>

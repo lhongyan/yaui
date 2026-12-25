@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Example wrapper showing yaziui as a pure selector for Bitwarden fields.
-# Usage: bash examples/bw-copy.sh   (requires bw logged in and yaziui built/installed)
+# Example wrapper showing yaui as a pure selector for Bitwarden fields.
+# Usage: bash examples/bw-copy.sh   (requires bw logged in and yaui built/installed)
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-YAZIUI_BIN="${YAZIUI_BIN:-yaziui}"
+YAUI_BIN="${YAUI_BIN:-yaui}"
 
 status="$(bw status 2>/dev/null | jq -r '.status // "unknown"')"
 if [ "$status" = "locked" ]; then
@@ -15,7 +15,7 @@ elif [ "$status" != "unlocked" ]; then
     exit 1
 fi
 
-item_id="$(python3 "$DIR/bitwarden.py" | "$YAZIUI_BIN" -o id)" || exit $?
+item_id="$(python3 "$DIR/bitwarden.py" | "$YAUI_BIN" -o id)" || exit $?
 if [ -z "$item_id" ]; then
     exit 0
 fi
@@ -29,7 +29,7 @@ field_key="$(jq '
       (if (.login.uris // []) | length > 0 then {id: "uri", name: "网址"} else empty end),
       (if (.notes // "") != "" then {id: "notes", name: "备注"} else empty end)
     ]
-' <<<"$item_json" | "$YAZIUI_BIN" -o id)" || exit $?
+' <<<"$item_json" | "$YAUI_BIN" -o id)" || exit $?
 [ -z "$field_key" ] && exit 0
 
 case "$field_key" in

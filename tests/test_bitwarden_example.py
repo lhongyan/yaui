@@ -106,11 +106,11 @@ class BitwardenExampleTest(unittest.TestCase):
             for tool in ("pbcopy", "xclip"):
                 write_exe(bin_dir / tool, f"#!/usr/bin/env bash\ncat > {shlex.quote(str(clip_path))}\n")
 
-            selector = base / "fake-yaziui"
+            selector = base / "fake-yaui"
             write_exe(
                 selector,
                 "#!/usr/bin/env bash\n"
-                f'count_file={shlex.quote(str(base / "yaziui_calls"))}\n'
+                f'count_file={shlex.quote(str(base / "yaui_calls"))}\n'
                 'n=0\n'
                 '[ -f "$count_file" ] && n=$(cat "$count_file")\n'
                 'n=$((n + 1))\n'
@@ -127,7 +127,7 @@ class BitwardenExampleTest(unittest.TestCase):
 
             env = os.environ.copy()
             env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
-            env["YAZIUI_BIN"] = str(selector)
+            env["YAUI_BIN"] = str(selector)
             env["DISPLAY"] = ":0"
             env.pop("WAYLAND_DISPLAY", None)
 
@@ -204,11 +204,11 @@ class BitwardenExampleTest(unittest.TestCase):
                 "fi\n"
                 "exit 1\n",
             )
-            selector = base / "fake-yaziui"
+            selector = base / "fake-yaui"
             write_exe(
                 selector,
                 "#!/usr/bin/env bash\n"
-                f'count_file={shlex.quote(str(base / "yaziui_calls"))}\n'
+                f'count_file={shlex.quote(str(base / "yaui_calls"))}\n'
                 'n=0\n'
                 '[ -f "$count_file" ] && n=$(cat "$count_file")\n'
                 'n=$((n + 1))\n'
@@ -225,7 +225,7 @@ class BitwardenExampleTest(unittest.TestCase):
 
             env = os.environ.copy()
             env["PATH"] = str(stub_bin) + os.pathsep + str(clean_bin)
-            env["YAZIUI_BIN"] = str(selector)
+            env["YAUI_BIN"] = str(selector)
             env.pop("WAYLAND_DISPLAY", None)
             env.pop("DISPLAY", None)
 

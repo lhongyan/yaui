@@ -1,4 +1,8 @@
 use crate::model::{Arena, PreviewSpec};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineKind {
@@ -151,10 +155,179 @@ pub fn preview_cmd_input_json(arena: &Arena, idx: usize) -> String {
     serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string())
 }
 
+struct ActiveJob {
+    seq: u64,
+    cancel: Arc<AtomicBool>,
+    rx: mpsc::Receiver<Result<String, String>>,
+}
+
+pub struct PreviewRunner {
+    cmd: String,
+    debounce: Duration,
+    timeout: Duration,
+    pending: Option<(u64, String, Instant)>,
+    active: Option<ActiveJob>,
+}
+
+impl PreviewRunner {
+    pub fn new(cmd: String) -> Self {
+        Self::with_timeouts(cmd, Duration::from_millis(60), Duration::from_secs(5))
+    }
+
+    pub fn with_timeouts(cmd: String, debounce: Duration, timeout: Duration) -> Self {
+        PreviewRunner { cmd, debounce, timeout, pending: None, active: None }
+    }
+
+    fn cancel_active(&mut self) {
+        if let Some(job) = self.active.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub fn request(&mut self, seq: u64, node_json: String) {
+        self.cancel_active();
+        self.pending = Some((seq, node_json, Instant::now()));
+    }
+
+    pub fn has_active_or_pending(&self) -> bool {
+        self.pending.is_some() || self.active.is_some()
+    }
+
+    pub fn cancel_all(&mut self) {
+        self.cancel_active();
+        self.pending = None;
+    }
+
+    pub fn poll(&mut self) -> Vec<(u64, Result<String, String>)> {
+        let mut out = Vec::new();
+        let mut disconnected = false;
+        if let Some(job) = &self.active {
+            loop {
+                match job.rx.try_recv() {
+                    Ok(res) => out.push((job.seq, res)),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.active = None;
+        }
+
+        let due = match &self.pending {
+            Some((_, _, since)) => since.elapsed() >= self.debounce,
+            None => false,
+        };
+        if due {
+            if let Some((seq, json, _)) = self.pending.take() {
+                self.cancel_active();
+                self.spawn_job(seq, json, &mut out);
+            }
+        }
+        out
+    }
+
+    fn spawn_job(&mut self, seq: u64, json: String, immediate_out: &mut Vec<(u64, Result<String, String>)>) {
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-c")
+            .arg(&self.cmd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let spawned = command.spawn();
+
+        let mut child = match spawned {
+            Ok(c) => c,
+            Err(e) => {
+                immediate_out.push((seq, Err(format!("预览命令启动失败: {}", e))));
+                return;
+            }
+        };
+
+        let cancel_thread = Arc::clone(&cancel);
+        let timeout = self.timeout;
+        std::thread::spawn(move || {
+            let kill_child = |child: &mut std::process::Child| {
+                #[cfg(unix)]
+                unsafe {
+                    libc::kill(-(child.id() as i32), libc::SIGKILL);
+                }
+                let _ = child.kill();
+            };
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write;
+                let _ = stdin.write_all(json.as_bytes());
+            }
+            let start = Instant::now();
+            loop {
+                if cancel_thread.load(Ordering::Relaxed) {
+                    kill_child(&mut child);
+                    let _ = child.wait();
+                    return;
+                }
+                match child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) => {
+                        if start.elapsed() >= timeout {
+                            kill_child(&mut child);
+                            let _ = child.wait_with_output();
+                            let _ = tx.send(Err("预览命令超时".to_string()));
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("预览命令状态查询失败: {}", e)));
+                        return;
+                    }
+                }
+            }
+            match child.wait_with_output() {
+                Ok(out) if out.status.success() => {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    let _ = tx.send(Ok(text.trim_end_matches(['\r', '\n']).to_string()));
+                }
+                Ok(out) => {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    let short: String = stderr.chars().take(2000).collect();
+                    let code = out.status.code().map(|c| c.to_string()).unwrap_or_else(|| "signal".to_string());
+                    let _ = tx.send(Err(format!("预览命令退出码 {}:\n{}", code, short.trim_end())));
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(format!("预览命令读取输出失败: {}", e)));
+                }
+            }
+        });
+
+        self.active = Some(ActiveJob { seq, cancel, rx });
+    }
+}
+
+impl Drop for PreviewRunner {
+    fn drop(&mut self) {
+        if let Some(job) = self.active.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        self.pending = None;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn sections_card_masks_secret_and_keeps_raw_value() {
@@ -229,5 +402,70 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&s).unwrap();
         assert_eq!(v["path"], json!("n/c"));
         assert_eq!(v["name"], json!("c"));
+    }
+
+    #[test]
+    fn runner_runs_command_and_passes_stdin_json() {
+        let mut r = PreviewRunner::with_timeouts("cat".to_string(), Duration::from_millis(10), Duration::from_secs(2));
+        r.request(1, "{\"path\":\"a\"}".to_string());
+        let start = Instant::now();
+        let mut found = None;
+        while start.elapsed() < Duration::from_secs(2) {
+            for (seq, res) in r.poll() {
+                if seq == 1 {
+                    found = Some(res);
+                }
+            }
+            if found.is_some() { break; }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let val = found.expect("no result within 2s").expect("cmd failed");
+        assert_eq!(val.trim(), "{\"path\":\"a\"}");
+    }
+
+    #[test]
+    fn runner_cancels_old_slow_command_and_drops_stale_result() {
+        let mut r = PreviewRunner::with_timeouts(
+            "read line; case \"$line\" in slow) sleep 5 ;; esac; echo got:$line".to_string(),
+            Duration::from_millis(10),
+            Duration::from_secs(3),
+        );
+        r.request(1, "slow\n".to_string());
+        std::thread::sleep(Duration::from_millis(40));
+        let _ = r.poll(); // start job 1
+        std::thread::sleep(Duration::from_millis(30));
+        let t0 = Instant::now();
+        r.request(2, "fast\n".to_string()); // cancels job 1 (which would sleep 5s)
+        let mut got2 = None;
+        let mut got1 = false;
+        while t0.elapsed() < Duration::from_millis(800) {
+            for (seq, res) in r.poll() {
+                if seq == 1 { got1 = true; }
+                if seq == 2 { got2 = Some(res); }
+            }
+            if got2.is_some() { break; }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!got1, "cancelled job 1 must not emit result");
+        assert_eq!(got2.expect("job 2 should finish quickly").unwrap(), "got:fast");
+        assert!(t0.elapsed() < Duration::from_millis(500), "job 1 cancellation did not interrupt slow job");
+    }
+
+    #[test]
+    fn runner_timeout_kills_hung_command() {
+        let mut r = PreviewRunner::with_timeouts("sleep 5".to_string(), Duration::from_millis(5), Duration::from_millis(120));
+        r.request(7, "x".to_string());
+        let start = Instant::now();
+        let mut res = None;
+        while start.elapsed() < Duration::from_secs(2) {
+            for (seq, v) in r.poll() {
+                if seq == 7 { res = Some(v); }
+            }
+            if res.is_some() { break; }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let err = res.expect("timeout did not produce result in 2s").unwrap_err();
+        assert!(err.contains("超时"));
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 }

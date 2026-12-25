@@ -1,4 +1,4 @@
-use crate::input::{format_output, OutputFormat};
+use crate::input::{format_output, OutputFormat, ThemeName};
 use crate::model::Arena;
 use crate::preview::{
     build_own_preview, classify_text_lines, default_json_preview, preview_cmd_input_json, LineKind,
@@ -32,6 +32,7 @@ pub struct App {
     pub should_quit: bool,
     pub term_size: (u16, u16),
     pub preview_viewport: (usize, usize),
+    pub theme: ThemeName,
 
     output_format: OutputFormat,
     runner: Option<PreviewRunner>,
@@ -70,6 +71,7 @@ impl App {
             should_quit: false,
             term_size: (100, 30),
             preview_viewport: (38, 20),
+            theme: ThemeName::Gruvbox,
             output_format,
             runner,
             runner_seq: 0,

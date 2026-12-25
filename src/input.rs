@@ -14,12 +14,21 @@ pub enum OutputFormat {
     Path,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeName {
+    Gruvbox,
+    TokyoNight,
+    OneDark,
+    Catppuccin,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cli {
     pub input_format: InputFormat,
     pub delimiter: char,
     pub output_format: OutputFormat,
     pub preview_cmd: Option<String>,
+    pub theme: ThemeName,
     pub help: bool,
 }
 
@@ -30,6 +39,7 @@ impl Default for Cli {
             delimiter: '/',
             output_format: OutputFormat::Json,
             preview_cmd: None,
+            theme: ThemeName::Gruvbox,
             help: false,
         }
     }
@@ -46,6 +56,7 @@ Options:
   -o, --output <json|id|name|path>
                                Format of selected node printed to stdout (default: json)
   --preview-cmd <cmd>          External preview command; receives node JSON on stdin
+  --theme <name>               Palette: gruvbox | tokyonight | onedark | catppuccin (default: gruvbox)
   -h, --help                   Print this help
 
 Exit codes: 0 = selected, 130 = cancelled, 2 = invalid input/args
@@ -87,6 +98,17 @@ pub fn parse_cli(args: &[String]) -> Result<Cli, String> {
                 i += 1;
                 let val = args.get(i).ok_or("--preview-cmd 缺少参数")?;
                 cli.preview_cmd = Some(val.clone());
+            }
+            "--theme" => {
+                i += 1;
+                let val = args.get(i).ok_or("--theme 缺少参数")?;
+                cli.theme = match val.to_ascii_lowercase().as_str() {
+                    "gruvbox" => ThemeName::Gruvbox,
+                    "tokyonight" => ThemeName::TokyoNight,
+                    "onedark" => ThemeName::OneDark,
+                    "catppuccin" => ThemeName::Catppuccin,
+                    _ => return Err(format!("未知主题: {}（可选 gruvbox/tokyonight/onedark/catppuccin）", val)),
+                };
             }
             _ => return Err(format!("未知参数: {}", a)),
         }
@@ -194,5 +216,15 @@ mod tests {
             serde_json::from_str(&format_output(&b, leaf, OutputFormat::Json)).unwrap();
         assert_eq!(v["path"], json!("dir/sub/item"));
         assert_eq!(v["name"], json!("item"));
+    }
+
+    #[test]
+    fn theme_cli_parsing_and_defaults() {
+        assert_eq!(parse_cli(&[]).unwrap().theme, ThemeName::Gruvbox);
+        assert_eq!(parse_cli(&args(&["--theme", "tokyonight"])).unwrap().theme, ThemeName::TokyoNight);
+        assert_eq!(parse_cli(&args(&["--theme", "ONEDARK"])).unwrap().theme, ThemeName::OneDark);
+        assert_eq!(parse_cli(&args(&["--theme", "catppuccin"])).unwrap().theme, ThemeName::Catppuccin);
+        assert!(parse_cli(&args(&["--theme", "solarized"])).is_err());
+        assert!(parse_cli(&args(&["--theme"])).is_err());
     }
 }

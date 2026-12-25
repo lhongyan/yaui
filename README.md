@@ -28,6 +28,7 @@ Options:
   -o, --output <json|id|name|path>
                                Format of selected node printed to stdout (default: json)
   --preview-cmd <cmd>          External preview command; receives node JSON on stdin
+  --theme <name>               Palette: gruvbox | tokyonight | onedark | catppuccin (default: gruvbox)
   -h, --help                   Print this help
 ```
 
@@ -37,7 +38,16 @@ Options:
 | `--delimiter <字符>` | `paths` 模式的路径分隔符，默认 `/`（取参数值的第一个字符） |
 | `-o` / `--output <json\|id\|name\|path>` | 选中退出时写到 `stdout` 的格式，默认 `json` |
 | `--preview-cmd <命令>` | 外部预览命令，通过 `/bin/sh -c <cmd>` 执行；仅对无自带预览的叶子节点生效 |
+| `--theme <名称>` | 配色主题：`gruvbox`（默认）、`tokyonight`、`onedark`、`catppuccin`（大小写不敏感） |
 | `-h` / `--help` | 打印帮助并退出（退出码 `0`，不进入 TUI） |
+
+### 界面与交互增强
+
+- **三栏与图标**：整体圆角外框 + 单列分隔线、目录/文件 Nerd Font 图标、选中行竖条高亮、目录行右侧子项数量徽章、列表/预览超长时的右侧滚动滑块、空目录/无匹配时的居中提示。
+- **过滤命中高亮**：`f` 过滤输入时，中栏命中子序列的字符实时高亮（未选中行橙色加粗、选中行黄色加粗下划线）。
+- **lualine 风底栏**：两行状态/提示栏，显示彩色模式徽章（`NORMAL` / `PREVIEW` / `OP-Y` / `FILTER` / `SEARCH` / `VISUAL` / `HELP`）、Powerline 路径面包屑和彩色键帽快捷键提示。
+- **which-key 风复制提示面板**：预览焦点下按 `y`（或普通模式下按 `g`）自动在底部弹出候选按键面板；继续输入 `i`、`a` 等前缀会实时缩小候选范围，`Esc` 取消操作即关闭面板。
+- **复制反馈与字段复制提示**：光标在预览字段行时右侧显示 ` 复制` 提示；`yy` 复制成功（或失败）时右下角弹出圆角 Toast 浮窗（约 3 秒自动消失，不显示真实密码）。
 
 注意：运行时必须把数据通过管道或重定向喂给 `stdin`（`stdin` 不能是终端 TTY，否则报参数/用法错误并以 `2` 退出）。数据读完后程序自动打开 `/dev/tty` 作为键盘输入与界面输出。
 
@@ -133,7 +143,7 @@ Options:
 | `l` / `→` | 高亮目录时进入该目录；高亮叶子时聚焦右侧预览 |
 | `Enter` / `o` | 输出当前高亮节点（按 `-o` 格式写 `stdout`）并以退出码 `0` 退出（中栏为空则提示不退出） |
 | `Ctrl+p` | 在列表焦点与预览焦点之间切换 |
-| `f` | 进入过滤输入：实时对中栏做大小写无关的子序列匹配；`Enter` 保留过滤并回到列表，`Esc` 清空过滤并回到列表，`Backspace` 删除字符 |
+| `f` | 进入过滤输入：实时对中栏做大小写无关的子序列匹配并高亮命中字符；`Enter` 保留过滤并回到列表，`Esc` 清空过滤并回到列表，`Backspace` 删除字符 |
 | `gg` / `G`（或 `Home` / `End`） | 跳到当前中栏首项 / 末项 |
 | `.` | 切换 `secret` 字段明文 / 掩码显示 |
 | `F` | 切换全屏预览（再按 `F` 恢复三栏与之前的焦点） |

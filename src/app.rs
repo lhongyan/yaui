@@ -1,0 +1,618 @@
+use crate::input::{format_output, OutputFormat};
+use crate::model::Arena;
+use crate::preview::{
+    build_own_preview, classify_text_lines, default_json_preview, preview_cmd_input_json, LineKind,
+    PreviewLine, PreviewRunner,
+};
+use crate::vim::{VimKey, VimOutcome, VimState};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    List,
+    Preview,
+}
+
+pub struct App {
+    pub arena: Arena,
+    pub current_dir: Option<usize>,
+    pub sel: usize,
+    pub mid_scroll: usize,
+    pub filter_query: String,
+    pub filter_input: Option<String>,
+    pub focus: Focus,
+    pub show_secrets: bool,
+    pub full_preview: bool,
+    pub help_open: bool,
+    pub preview_lines: Vec<PreviewLine>,
+    pub vim: VimState,
+    pub status_msg: Option<(String, Instant)>,
+    pub should_quit: bool,
+    pub term_size: (u16, u16),
+    pub preview_viewport: (usize, usize),
+
+    output_format: OutputFormat,
+    runner: Option<PreviewRunner>,
+    runner_seq: u64,
+    latest_req: Option<(u64, usize)>,
+    external_cache: HashMap<usize, Vec<PreviewLine>>,
+    clipboard_fn: Box<dyn Fn(&str) -> Result<(), String> + Send>,
+    result: Option<String>,
+    full_prev_focus: Focus,
+    preview_for_node: Option<usize>,
+    g_pending: bool,
+}
+
+impl App {
+    pub fn new(
+        arena: Arena,
+        preview_cmd: Option<String>,
+        output_format: OutputFormat,
+        clipboard_fn: Box<dyn Fn(&str) -> Result<(), String> + Send>,
+    ) -> Self {
+        let runner = preview_cmd.map(PreviewRunner::new);
+        let mut app = App {
+            arena,
+            current_dir: None,
+            sel: 0,
+            mid_scroll: 0,
+            filter_query: String::new(),
+            filter_input: None,
+            focus: Focus::List,
+            show_secrets: false,
+            full_preview: false,
+            help_open: false,
+            preview_lines: Vec::new(),
+            vim: VimState::new(),
+            status_msg: None,
+            should_quit: false,
+            term_size: (100, 30),
+            preview_viewport: (38, 20),
+            output_format,
+            runner,
+            runner_seq: 0,
+            latest_req: None,
+            external_cache: HashMap::new(),
+            clipboard_fn,
+            result: None,
+            full_prev_focus: Focus::List,
+            preview_for_node: None,
+            g_pending: false,
+        };
+        app.refresh_preview();
+        app
+    }
+
+    pub fn result_string(&self) -> Option<String> {
+        self.result.clone()
+    }
+
+    pub fn exit_code(&self) -> u8 {
+        if self.result.is_some() { 0 } else { 130 }
+    }
+
+    pub fn visible_middle(&self) -> Vec<usize> {
+        let children = self.arena.children_of(self.current_dir);
+        let query = self.filter_input.as_deref().unwrap_or(&self.filter_query);
+        self.arena.filter_indices(&children, query)
+    }
+
+    pub fn visible_left(&self) -> (Vec<usize>, Option<usize>) {
+        let parent = self.arena.parent_dir(self.current_dir);
+        let items = self.arena.children_of(parent);
+        let hl = self.current_dir.and_then(|d| items.iter().position(|&i| i == d));
+        (items, hl)
+    }
+
+    pub fn current_selected(&self) -> Option<usize> {
+        let vis = self.visible_middle();
+        vis.get(self.sel).copied()
+    }
+
+    pub fn breadcrumb(&self) -> String {
+        match self.current_dir {
+            None => "/".to_string(),
+            Some(d) => format!("/{}", self.arena.nodes[d].path),
+        }
+    }
+
+    fn clamp_sel(&mut self) {
+        let len = self.visible_middle().len();
+        if len == 0 {
+            self.sel = 0;
+        } else if self.sel >= len {
+            self.sel = len - 1;
+        }
+    }
+
+    fn set_status(&mut self, msg: impl Into<String>) {
+        self.status_msg = Some((msg.into(), Instant::now()));
+    }
+
+    fn refresh_preview(&mut self) {
+        let target = self.current_selected();
+        let node_changed = self.preview_for_node != target;
+        self.preview_for_node = target;
+
+        if let Some(idx) = target {
+            if let Some(lines) = build_own_preview(&self.arena, idx, self.show_secrets) {
+                self.preview_lines = lines;
+                if let Some(r) = self.runner.as_mut() {
+                    r.cancel_all();
+                }
+                self.latest_req = None;
+            } else if self.runner.is_some() {
+                if let Some(cached) = self.external_cache.get(&idx) {
+                    self.preview_lines = cached.clone();
+                    if let Some(r) = self.runner.as_mut() {
+                        r.cancel_all();
+                    }
+                    self.latest_req = None;
+                } else {
+                    self.preview_lines = vec![PreviewLine {
+                        display: "正在加载预览…".to_string(),
+                        raw_value: None,
+                        kind: LineKind::Text,
+                    }];
+                    if self.latest_req.map(|(_, n)| n) != Some(idx) {
+                        self.runner_seq += 1;
+                        let seq = self.runner_seq;
+                        let json = preview_cmd_input_json(&self.arena, idx);
+                        if let Some(r) = self.runner.as_mut() {
+                            r.request(seq, json);
+                            self.latest_req = Some((seq, idx));
+                        }
+                    }
+                }
+            } else {
+                self.preview_lines = default_json_preview(&self.arena.nodes[idx].raw);
+                if let Some(r) = self.runner.as_mut() {
+                    r.cancel_all();
+                }
+                self.latest_req = None;
+            }
+        } else {
+            self.preview_lines = Vec::new();
+            if let Some(r) = self.runner.as_mut() {
+                r.cancel_all();
+            }
+            self.latest_req = None;
+        }
+
+        if node_changed {
+            self.vim = VimState::new();
+        }
+        self.vim.ensure_visible(self.preview_viewport);
+    }
+
+    pub fn tick(&mut self) {
+        let results = match self.runner.as_mut() {
+            Some(r) => r.poll(),
+            None => Vec::new(),
+        };
+        for (seq, res) in results {
+            let Some((req_seq, idx)) = self.latest_req else {
+                continue;
+            };
+            if req_seq != seq {
+                continue;
+            }
+            let mut lines = match res {
+                Ok(text) => classify_text_lines(&text),
+                Err(msg) => vec![PreviewLine { display: msg, raw_value: None, kind: LineKind::Text }],
+            };
+            if lines.is_empty() {
+                lines.push(PreviewLine { display: String::new(), raw_value: None, kind: LineKind::Text });
+            }
+            self.external_cache.insert(idx, lines.clone());
+            if self.current_selected() == Some(idx) && build_own_preview(&self.arena, idx, self.show_secrets).is_none() {
+                self.vim.line = self.vim.line.min(lines.len().saturating_sub(1));
+                self.preview_lines = lines;
+                self.vim.ensure_visible(self.preview_viewport);
+            }
+        }
+        if let Some((_, since)) = &self.status_msg {
+            if since.elapsed() >= Duration::from_secs(3) {
+                self.status_msg = None;
+            }
+        }
+    }
+
+    fn handle_yank(&mut self, text: String, label: String) {
+        if text.is_empty() {
+            self.set_status("无可复制内容");
+            return;
+        }
+        let count = text.chars().count();
+        match (self.clipboard_fn)(&text) {
+            Ok(()) => self.set_status(format!("已复制 [{}]（{} 字符）", label, count)),
+            Err(e) => self.set_status(format!("复制失败：{}", e)),
+        }
+    }
+
+    fn to_vim_key(key: KeyEvent) -> Option<VimKey> {
+        match key.code {
+            KeyCode::Esc => Some(VimKey::Esc),
+            KeyCode::Enter => Some(VimKey::Enter),
+            KeyCode::Backspace => Some(VimKey::Backspace),
+            KeyCode::Up => Some(VimKey::Up),
+            KeyCode::Down => Some(VimKey::Down),
+            KeyCode::Left => Some(VimKey::Left),
+            KeyCode::Right => Some(VimKey::Right),
+            KeyCode::PageUp => Some(VimKey::PageUp),
+            KeyCode::PageDown => Some(VimKey::PageDown),
+            KeyCode::Home => Some(VimKey::Home),
+            KeyCode::End => Some(VimKey::End),
+            KeyCode::Char(c) => {
+                if key.modifiers.contains(KeyModifiers::CONTROL) {
+                    Some(VimKey::Ctrl(c.to_ascii_lowercase()))
+                } else if key.modifiers.contains(KeyModifiers::ALT) {
+                    None
+                } else {
+                    Some(VimKey::Char(c))
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        if key.kind != KeyEventKind::Press {
+            return;
+        }
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.result = None;
+            self.should_quit = true;
+            return;
+        }
+        if self.help_open {
+            match key.code {
+                KeyCode::Esc | KeyCode::F(1) => self.help_open = false,
+                KeyCode::Char('q') | KeyCode::Char('~') => self.help_open = false,
+                _ => {}
+            }
+            return;
+        }
+        if key.code == KeyCode::F(1) || key.code == KeyCode::Char('~') {
+            self.help_open = true;
+            return;
+        }
+        if self.filter_input.is_some() {
+            match key.code {
+                KeyCode::Esc => {
+                    self.filter_input = None;
+                    self.filter_query.clear();
+                    self.sel = 0;
+                    self.refresh_preview();
+                }
+                KeyCode::Enter => {
+                    self.filter_query = self.filter_input.take().unwrap_or_default();
+                    self.clamp_sel();
+                    self.refresh_preview();
+                }
+                KeyCode::Backspace => {
+                    if let Some(s) = self.filter_input.as_mut() {
+                        s.pop();
+                    }
+                    self.sel = 0;
+                    self.refresh_preview();
+                }
+                KeyCode::Char(c) => {
+                    if let Some(s) = self.filter_input.as_mut() {
+                        s.push(c);
+                    }
+                    self.sel = 0;
+                    self.refresh_preview();
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if key.code == KeyCode::Char('F') && !key.modifiers.contains(KeyModifiers::CONTROL) {
+            if !self.full_preview {
+                self.full_prev_focus = self.focus;
+                self.full_preview = true;
+            } else {
+                self.full_preview = false;
+                self.focus = self.full_prev_focus;
+            }
+            return;
+        }
+        if key.code == KeyCode::Char('p') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.focus = match self.focus {
+                Focus::List => Focus::Preview,
+                Focus::Preview => Focus::List,
+            };
+            return;
+        }
+
+        if self.focus == Focus::Preview {
+            if let Some(vk) = Self::to_vim_key(key) {
+                let outcome = self.vim.handle_key(vk, &self.preview_lines, self.preview_viewport);
+                match outcome {
+                    VimOutcome::None => {}
+                    VimOutcome::ExitPreview => self.focus = Focus::List,
+                    VimOutcome::Quit => {
+                        self.result = None;
+                        self.should_quit = true;
+                    }
+                    VimOutcome::ToggleSecret => {
+                        self.show_secrets = !self.show_secrets;
+                        self.refresh_preview();
+                    }
+                    VimOutcome::Message(m) => self.set_status(m),
+                    VimOutcome::Yank { text, label } => self.handle_yank(text, label),
+                }
+            }
+            return;
+        }
+
+        let mid_len = self.visible_middle().len();
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => {
+                if mid_len > 0 && self.sel < mid_len - 1 {
+                    self.sel += 1;
+                    self.refresh_preview();
+                }
+                self.g_pending = false;
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                if self.sel > 0 {
+                    self.sel -= 1;
+                    self.refresh_preview();
+                }
+                self.g_pending = false;
+            }
+            KeyCode::Char('h') | KeyCode::Left => {
+                if let Some(d) = self.current_dir {
+                    self.current_dir = self.arena.parent_dir(Some(d));
+                    self.filter_query.clear();
+                    self.filter_input = None;
+                    self.sel = self
+                        .visible_middle()
+                        .iter()
+                        .position(|&i| i == d)
+                        .unwrap_or(0);
+                    self.clamp_sel();
+                    self.refresh_preview();
+                }
+                self.g_pending = false;
+            }
+            KeyCode::Char('l') | KeyCode::Right => {
+                if let Some(idx) = self.current_selected() {
+                    if self.arena.nodes[idx].is_dir {
+                        self.current_dir = Some(idx);
+                        self.filter_query.clear();
+                        self.filter_input = None;
+                        self.sel = 0;
+                        self.refresh_preview();
+                    } else {
+                        self.focus = Focus::Preview;
+                    }
+                }
+                self.g_pending = false;
+            }
+            KeyCode::Enter | KeyCode::Char('o') => {
+                if let Some(idx) = self.current_selected() {
+                    self.result = Some(format_output(&self.arena, idx, self.output_format));
+                    self.should_quit = true;
+                } else {
+                    self.set_status("空目录无可选中项");
+                }
+                self.g_pending = false;
+            }
+            KeyCode::Char('q') | KeyCode::Esc => {
+                self.result = None;
+                self.should_quit = true;
+            }
+            KeyCode::Char('f') => {
+                self.filter_input = Some(self.filter_query.clone());
+                self.g_pending = false;
+            }
+            KeyCode::Char('.') => {
+                self.show_secrets = !self.show_secrets;
+                self.refresh_preview();
+            }
+            KeyCode::Char('g') => {
+                if self.g_pending {
+                    self.sel = 0;
+                    self.g_pending = false;
+                    self.refresh_preview();
+                } else {
+                    self.g_pending = true;
+                }
+            }
+            KeyCode::Char('G') | KeyCode::End => {
+                self.sel = mid_len.saturating_sub(1);
+                self.clamp_sel();
+                self.refresh_preview();
+                self.g_pending = false;
+            }
+            KeyCode::Home => {
+                self.sel = 0;
+                self.refresh_preview();
+                self.g_pending = false;
+            }
+            _ => {
+                self.g_pending = false;
+            }
+        }
+    }
+
+    pub fn handle_mouse(&mut self, m: MouseEvent) {
+        let w = self.term_size.0;
+        let right_x = w * 60 / 100;
+        let left_x = w * 25 / 100;
+        match m.kind {
+            MouseEventKind::ScrollDown => {
+                if !self.full_preview && m.column >= right_x {
+                    self.vim.move_lines_by(3, &self.preview_lines, self.preview_viewport);
+                } else {
+                    let len = self.visible_middle().len();
+                    if len > 0 {
+                        self.sel = (self.sel + 3).min(len - 1);
+                        self.refresh_preview();
+                    }
+                }
+            }
+            MouseEventKind::ScrollUp => {
+                if !self.full_preview && m.column >= right_x {
+                    self.vim.move_lines_by(-3, &self.preview_lines, self.preview_viewport);
+                } else {
+                    self.sel = self.sel.saturating_sub(3);
+                    self.refresh_preview();
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if !self.full_preview && m.column >= right_x {
+                    self.focus = Focus::Preview;
+                } else if !self.full_preview {
+                    self.focus = Focus::List;
+                    if m.column >= left_x && m.row >= 1 {
+                        let idx = (m.row - 1) as usize + self.mid_scroll;
+                        if idx < self.visible_middle().len() {
+                            self.sel = idx;
+                            self.refresh_preview();
+                        }
+                    }
+                } else {
+                    self.focus = Focus::Preview;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    fn make_app(v: serde_json::Value, fmt: OutputFormat) -> (App, Arc<Mutex<Vec<String>>>) {
+        let store = Arc::new(Mutex::new(Vec::new()));
+        let s2 = Arc::clone(&store);
+        let arena = Arena::from_json(&v).unwrap();
+        let app = App::new(
+            arena,
+            None,
+            fmt,
+            Box::new(move |text: &str| {
+                s2.lock().unwrap().push(text.to_string());
+                Ok(())
+            }),
+        );
+        (app, store)
+    }
+
+    fn key(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+    }
+
+    fn sample() -> serde_json::Value {
+        json!([
+            { "id": "d1", "name": "dir1", "children": [
+                { "id": "a", "name": "alpha" },
+                { "id": "b", "name": "beta" }
+            ] },
+            { "id": "top", "name": "topleaf" }
+        ])
+    }
+
+    #[test]
+    fn navigation_l_enters_dir_and_h_returns_to_same_position() {
+        let (mut app, _) = make_app(sample(), OutputFormat::Id);
+        assert_eq!(app.breadcrumb(), "/");
+        app.handle_key(key('l')); // enter dir1
+        assert!(app.current_dir.is_some());
+        assert_eq!(app.breadcrumb(), "/dir1");
+        app.handle_key(key('j'));
+        assert_eq!(app.current_selected().map(|i| app.arena.nodes[i].id.clone()), Some(Some("b".into())));
+        app.handle_key(key('h')); // back to root
+        assert_eq!(app.current_dir, None);
+        assert_eq!(app.breadcrumb(), "/");
+        assert_eq!(app.sel, 0); // dir1 was index 0
+    }
+
+    #[test]
+    fn enter_outputs_selection_and_sets_exit_zero() {
+        let (mut app, _) = make_app(sample(), OutputFormat::Name);
+        app.handle_key(key('j')); // select topleaf
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.should_quit);
+        assert_eq!(app.result_string().as_deref(), Some("topleaf"));
+        assert_eq!(app.exit_code(), 0);
+    }
+
+    #[test]
+    fn filter_f_type_enter_and_esc_clear_and_quit() {
+        let (mut app, _) = make_app(sample(), OutputFormat::Name);
+        app.handle_key(key('f'));
+        assert!(app.filter_input.is_some());
+        app.handle_key(key('t')); // matches topleaf at root
+        assert_eq!(app.visible_middle().len(), 1);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_eq!(app.filter_query, "t");
+        assert!(app.filter_input.is_none());
+        app.handle_key(key('f'));
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.filter_query, "");
+        assert!(app.filter_input.is_none());
+        assert!(!app.should_quit);
+
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.should_quit);
+        assert_eq!(app.exit_code(), 130);
+    }
+
+    #[test]
+    fn preview_yank_secret_copies_real_value_and_status_hides_secret() {
+        let v = json!([{
+            "name": "mail", "preview": { "sections": [{ "title": "凭据", "fields": [
+                { "label": "用户名", "value": "10908" },
+                { "label": "密码", "value": "supersecret99", "secret": true }
+            ] }] }
+        }]);
+        let (mut app, store) = make_app(v, OutputFormat::Name);
+        assert!(app.preview_lines.iter().all(|l| !l.display.contains("supersecret99")));
+        app.handle_key(key('l')); // focus preview on leaf
+        assert_eq!(app.focus, Focus::Preview);
+        // card: line0 title, line1 blank, line2 section, line3 username, line4 password
+        app.vim.line = 4;
+        app.handle_key(key('y'));
+        app.handle_key(key('y'));
+        assert_eq!(store.lock().unwrap().as_slice(), &["supersecret99".to_string()]);
+        let (msg, _) = app.status_msg.clone().unwrap();
+        assert!(!msg.contains("supersecret99"));
+        assert!(msg.contains("密码"));
+
+        // '.' toggles plaintext display while keeping cursor line
+        app.handle_key(key('.'));
+        assert!(app.preview_lines[app.vim.line].display.contains("supersecret99"));
+        // Esc leaves preview focus back to list
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.focus, Focus::List);
+        assert!(!app.should_quit);
+        // q in list quits with 130
+        app.handle_key(key('q'));
+        assert!(app.should_quit);
+        assert_eq!(app.exit_code(), 130);
+    }
+
+    #[test]
+    fn help_overlay_blocks_other_keys_until_closed() {
+        let (mut app, _) = make_app(sample(), OutputFormat::Name);
+        app.handle_key(key('~'));
+        assert!(app.help_open);
+        app.handle_key(key('j'));
+        assert_eq!(app.sel, 0);
+        app.handle_key(key('q'));
+        assert!(!app.help_open);
+        assert!(!app.should_quit);
+    }
+}

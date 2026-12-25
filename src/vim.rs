@@ -212,7 +212,7 @@ impl VimState {
         }
         let n = lines.len();
         let start_line = self.line.min(n - 1);
-        for step in 0..n {
+        for step in 0..=n {
             let row = if forward {
                 (start_line + step) % n
             } else if step == 0 {
@@ -571,6 +571,54 @@ mod tests {
         let out = press(&mut s, VimKey::Enter, &ls);
         assert_eq!(out, VimOutcome::Message("无匹配".to_string()));
         assert_eq!((s.line, s.col), origin);
+    }
+
+    #[test]
+    fn search_wraps_to_earlier_match_on_same_start_row() {
+        let ls = lines_of(&["foo x foo", "zzz"]);
+        let mut s = VimState::new();
+        s.last_search = "foo".to_string();
+
+        // n from after the last match on row 0 wraps to (0, 0)
+        s.line = 0;
+        s.col = 8;
+        assert_eq!(press(&mut s, VimKey::Char('n'), &ls), VimOutcome::None);
+        assert_eq!((s.line, s.col), (0, 0));
+
+        // N from before the first match on row 0 wraps to (0, 6)
+        assert_eq!(press(&mut s, VimKey::Char('N'), &ls), VimOutcome::None);
+        assert_eq!((s.line, s.col), (0, 6));
+
+        // single-line n forward to second match then wrap back to col 0
+        let single = lines_of(&["apple x apple"]);
+        s.line = 0;
+        s.col = 0;
+        s.last_search = "apple".to_string();
+        press(&mut s, VimKey::Char('n'), &single);
+        assert_eq!((s.line, s.col), (0, 8));
+        press(&mut s, VimKey::Char('n'), &single);
+        assert_eq!((s.line, s.col), (0, 0));
+
+        // / Enter from past the last match start on single line wraps back to col 0
+        s.line = 0;
+        s.col = 12;
+        press(&mut s, VimKey::Char('/'), &single);
+        for c in "apple".chars() {
+            press(&mut s, VimKey::Char(c), &single);
+        }
+        assert_eq!(press(&mut s, VimKey::Enter, &single), VimOutcome::None);
+        assert_eq!((s.line, s.col), (0, 0));
+
+        // genuinely missing query still reports 无匹配 and keeps cursor
+        press(&mut s, VimKey::Char('/'), &single);
+        for c in "missing".chars() {
+            press(&mut s, VimKey::Char(c), &single);
+        }
+        assert_eq!(
+            press(&mut s, VimKey::Enter, &single),
+            VimOutcome::Message("无匹配".to_string())
+        );
+        assert_eq!((s.line, s.col), (0, 0));
     }
 
     #[test]

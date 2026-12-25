@@ -1,0 +1,18 @@
+[package]
+name = "yaziui"
+version = "0.1.0"
+edition = "2021"
+description = "Yazi-inspired hierarchical TUI selector with vim-mode preview"
+
+[dependencies]
+ratatui = "0.29.0"
+crossterm = "0.28.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+unicode-width = "0.2"
+libc = "0.2"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = true

@@ -29,6 +29,7 @@ Options:
                                Format of selected node printed to stdout (default: json)
   --preview-cmd <cmd>          External preview command; receives node JSON on stdin
   --theme <name>               Palette: gruvbox | tokyonight | onedark | catppuccin (default: gruvbox)
+  --no-icons                   Disable Nerd Font icons (plain ASCII/text fallbacks)
   -h, --help                   Print this help
 ```
 
@@ -39,15 +40,19 @@ Options:
 | `-o` / `--output <json\|id\|name\|path>` | 选中退出时写到 `stdout` 的格式，默认 `json` |
 | `--preview-cmd <命令>` | 外部预览命令，通过 `/bin/sh -c <cmd>` 执行；仅对无自带预览的叶子节点生效 |
 | `--theme <名称>` | 配色主题：`gruvbox`（默认）、`tokyonight`、`onedark`、`catppuccin`（大小写不敏感） |
+| `--no-icons` | 关闭 Nerd Font 图标，改用 `+` / `-` 等纯文本符号（适合无 Nerd Font 的远程终端） |
 | `-h` / `--help` | 打印帮助并退出（退出码 `0`，不进入 TUI） |
 
 ### 界面与交互增强
 
-- **三栏与图标**：整体圆角外框 + 单列分隔线、目录/文件 Nerd Font 图标、选中行竖条高亮、目录行右侧子项数量徽章、列表/预览超长时的右侧滚动滑块、空目录/无匹配时的居中提示。
+- **三栏与图标**：整体圆角外框 + 单列分隔线、Powerline 半圆端点的「圆角胶囊」选中条、非聚焦栏文字自动变暗突出焦点列；终端宽度小于 80 列时自动收起左栏变为两栏（`h` 仍可返回上级），拉宽自动恢复三栏。
+- **智能条目图标**：内置关键词自动匹配（邮箱 ``、Git/GitHub ``、SSH/服务器 ``、银行卡/支付 ``、普通目录 ``、文件 ``）；JSON 节点可选 `"icon"`（自定义图标字符）与 `"color"`（如 `"#fabd2f"`）字段可覆盖默认图标与颜色。
+- **目录徽章与鼠标**：目录行右侧显示子项数量徽章；支持滚轮滚动、点击聚焦，以及鼠标双击列表项直接选中并输出（等价于按 `Enter`）。
 - **过滤命中高亮**：`f` 过滤输入时，中栏命中子序列的字符实时高亮（未选中行橙色加粗、选中行黄色加粗下划线）。
 - **lualine 风底栏**：两行状态/提示栏，显示彩色模式徽章（`NORMAL` / `PREVIEW` / `OP-Y` / `FILTER` / `SEARCH` / `VISUAL` / `HELP`）、Powerline 路径面包屑和彩色键帽快捷键提示。
 - **which-key 风复制提示面板**：预览焦点下按 `y`（或普通模式下按 `g`）自动在底部弹出候选按键面板；继续输入 `i`、`a` 等前缀会实时缩小候选范围，`Esc` 取消操作即关闭面板。
 - **复制反馈与字段复制提示**：光标在预览字段行时右侧显示 ` 复制` 提示；`yy` 复制成功（或失败）时右下角弹出圆角 Toast 浮窗（约 3 秒自动消失，不显示真实密码）。
+- **内层分组圆角卡片与加载动画**：带 `preview.sections` 的详情卡片中，每个分组渲染成独立圆角小框（光标所在分组边框黄色高亮），不改变 `preview_lines` 逻辑行序与 vim 键位行为；外部 `--preview-cmd` 加载过程中预览区显示居中转动 Spinner（60ms 防抖之外仍可即时取消）。
 
 注意：运行时必须把数据通过管道或重定向喂给 `stdin`（`stdin` 不能是终端 TTY，否则报参数/用法错误并以 `2` 退出）。数据读完后程序自动打开 `/dev/tty` 作为键盘输入与界面输出。
 

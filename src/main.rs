@@ -71,6 +71,7 @@ fn run() -> u8 {
         };
         let mut app = App::new(arena, cli.preview_cmd, cli.output_format, Box::new(copy_text));
         app.theme = cli.theme;
+        app.no_icons = cli.no_icons;
         loop {
             app.tick();
             if session.terminal.draw(|f| yaziui::ui::render(f, &mut app)).is_err() {

@@ -33,6 +33,12 @@ pub struct App {
     pub term_size: (u16, u16),
     pub preview_viewport: (usize, usize),
     pub theme: ThemeName,
+    pub no_icons: bool,
+    pub preview_loading: bool,
+    pub spinner_frame: usize,
+    pub preview_screen_scroll: usize,
+    pub mid_col_start: u16,
+    pub right_col_start: u16,
 
     output_format: OutputFormat,
     runner: Option<PreviewRunner>,
@@ -44,6 +50,7 @@ pub struct App {
     full_prev_focus: Focus,
     preview_for_node: Option<usize>,
     g_pending: bool,
+    last_click: Option<(u16, u16, Instant)>,
 }
 
 impl App {
@@ -72,6 +79,12 @@ impl App {
             term_size: (100, 30),
             preview_viewport: (38, 20),
             theme: ThemeName::Gruvbox,
+            no_icons: false,
+            preview_loading: false,
+            spinner_frame: 0,
+            preview_screen_scroll: 0,
+            mid_col_start: 23,
+            right_col_start: 60,
             output_format,
             runner,
             runner_seq: 0,
@@ -82,6 +95,7 @@ impl App {
             full_prev_focus: Focus::List,
             preview_for_node: None,
             g_pending: false,
+            last_click: None,
         };
         app.refresh_preview();
         app
@@ -137,6 +151,7 @@ impl App {
         let target = self.current_selected();
         let node_changed = self.preview_for_node != target;
         self.preview_for_node = target;
+        self.preview_loading = false;
 
         if let Some(idx) = target {
             if let Some(lines) = build_own_preview(&self.arena, idx, self.show_secrets) {
@@ -158,6 +173,7 @@ impl App {
                         raw_value: None,
                         kind: LineKind::Text,
                     }];
+                    self.preview_loading = true;
                     if self.latest_req.map(|(_, n)| n) != Some(idx) {
                         self.runner_seq += 1;
                         let seq = self.runner_seq;
@@ -185,11 +201,15 @@ impl App {
 
         if node_changed {
             self.vim = VimState::new();
+            self.preview_screen_scroll = 0;
         }
         self.vim.ensure_visible(self.preview_viewport);
     }
 
     pub fn tick(&mut self) {
+        if self.preview_loading {
+            self.spinner_frame = (self.spinner_frame + 1) % 10;
+        }
         let results = match self.runner.as_mut() {
             Some(r) => r.poll(),
             None => Vec::new(),
@@ -212,6 +232,7 @@ impl App {
             if self.current_selected() == Some(idx) && build_own_preview(&self.arena, idx, self.show_secrets).is_none() {
                 self.vim.line = self.vim.line.min(lines.len().saturating_sub(1));
                 self.preview_lines = lines;
+                self.preview_loading = false;
                 self.vim.ensure_visible(self.preview_viewport);
             }
         }
@@ -449,9 +470,8 @@ impl App {
     }
 
     pub fn handle_mouse(&mut self, m: MouseEvent) {
-        let w = self.term_size.0;
-        let right_x = w * 60 / 100;
-        let left_x = w * 25 / 100;
+        let right_x = self.right_col_start;
+        let left_x = self.mid_col_start;
         match m.kind {
             MouseEventKind::ScrollDown => {
                 if !self.full_preview && m.column >= right_x {
@@ -475,17 +495,32 @@ impl App {
             MouseEventKind::Down(MouseButton::Left) => {
                 if !self.full_preview && m.column >= right_x {
                     self.focus = Focus::Preview;
+                    self.last_click = None;
                 } else if !self.full_preview {
                     self.focus = Focus::List;
-                    if m.column >= left_x && m.row >= 1 {
+                    if m.column >= left_x && m.column < right_x && m.row >= 2 {
                         let idx = (m.row.saturating_sub(2)) as usize + self.mid_scroll;
                         if idx < self.visible_middle().len() {
                             self.sel = idx;
                             self.refresh_preview();
+                            let now = Instant::now();
+                            let double = match self.last_click {
+                                Some((_, lr, lt)) => lr == m.row && now.duration_since(lt) <= Duration::from_millis(350),
+                                None => false,
+                            };
+                            if double {
+                                self.last_click = None;
+                                self.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                            } else {
+                                self.last_click = Some((m.column, m.row, now));
+                            }
                         }
+                    } else {
+                        self.last_click = None;
                     }
                 } else {
                     self.focus = Focus::Preview;
+                    self.last_click = None;
                 }
             }
             _ => {}

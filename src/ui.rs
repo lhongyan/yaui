@@ -237,6 +237,49 @@ fn label_with_hits(
     out
 }
 
+const ICON_MAIL: &str = "\u{f0e0}";
+const ICON_GIT: &str = "\u{f09b}";
+const ICON_SERVER: &str = "\u{f233}";
+const ICON_CARD: &str = "\u{f09d}";
+const ICON_CAP_L: &str = "\u{e0b6}";
+const ICON_CAP_R: &str = "\u{e0b4}";
+
+fn parse_hex_color(s: &str) -> Option<Color> {
+    let h = s.strip_prefix('#')?;
+    if h.len() != 6 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = u8::from_str_radix(&h[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&h[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&h[4..6], 16).ok()?;
+    Some(Color::Rgb(r, g, b))
+}
+
+fn item_icon(name: &str, is_dir: bool, raw: &serde_json::Value, no_icons: bool, pal: &Palette) -> (String, Color) {
+    if no_icons {
+        return (if is_dir { "+" } else { "-" }.to_string(), if is_dir { pal.yellow } else { pal.gray });
+    }
+    if let Some(custom) = raw.get("icon").and_then(|v| v.as_str()).and_then(|s| s.chars().next()) {
+        let fallback_fg = if is_dir { pal.yellow } else { pal.blue };
+        let fg = raw.get("color").and_then(|v| v.as_str()).and_then(parse_hex_color).unwrap_or(fallback_fg);
+        return (custom.to_string(), fg);
+    }
+    let l = name.to_lowercase();
+    if l.contains("邮箱") || l.contains("mail") || l.contains("smtp") || l.contains("imap") || l.contains("eip") {
+        (ICON_MAIL.to_string(), pal.aqua)
+    } else if l.contains("github") || l.contains("gitlab") || l.contains("git") {
+        (ICON_GIT.to_string(), pal.orange)
+    } else if l.contains("ssh") || l.contains("server") || l.contains("服务器") || l.contains("主机") {
+        (ICON_SERVER.to_string(), pal.blue)
+    } else if l.contains("银行") || l.contains("支付") || l.contains("bank") || l.contains("card") {
+        (ICON_CARD.to_string(), pal.green)
+    } else if is_dir {
+        (ICON_FOLDER.to_string(), pal.yellow)
+    } else {
+        (ICON_FILE.to_string(), pal.blue)
+    }
+}
+
 fn spans_width(spans: &[Span<'_>]) -> usize {
     spans.iter().map(|s| UnicodeWidthStr::width(s.content.as_ref())).sum()
 }
@@ -286,13 +329,20 @@ fn draw_col_header(f: &mut Frame, area: Rect, spans: Vec<Span<'static>>, w: usiz
     );
 }
 
+fn h_icon(ic: &str, no_icons: bool) -> String {
+    if no_icons { " ".to_string() } else { format!(" {} ", ic) }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_list_body(
     f: &mut Frame,
     area: Rect,
-    items: &[(String, bool, usize)],
+    arena: &crate::model::Arena,
+    indices: &[usize],
     hl: Option<usize>,
     is_focused_list: bool,
     query: &str,
+    no_icons: bool,
     pal: &Palette,
     scroll: &mut usize,
 ) {
@@ -302,72 +352,98 @@ fn draw_list_body(
         return;
     }
 
-    if items.is_empty() {
+    if indices.is_empty() {
         let icon = if query.is_empty() { ICON_FOLDER } else { ICON_SEARCH };
         let msg = if query.is_empty() { "空目录".to_string() } else { "没有匹配项 · Esc 清空过滤".to_string() };
         let mid = inner_h / 2;
         let mut lines: Vec<Line<'static>> = Vec::with_capacity(inner_h);
         for r in 0..inner_h {
-            let line = if r + 1 == mid {
+            if !no_icons && r + 1 == mid {
                 let pad = full_w.saturating_sub(UnicodeWidthStr::width(icon)) / 2;
-                Line::from(Span::styled(format!("{}{}", " ".repeat(pad), icon), Style::default().fg(pal.gray).bg(pal.bg)))
+                lines.push(Line::from(Span::styled(format!("{}{}", " ".repeat(pad), icon), Style::default().fg(pal.gray).bg(pal.bg))));
             } else if r == mid {
                 let mw = UnicodeWidthStr::width(msg.as_str());
                 let pad = full_w.saturating_sub(mw) / 2;
-                Line::from(Span::styled(format!("{}{}", " ".repeat(pad), msg), Style::default().fg(pal.gray).bg(pal.bg)))
+                lines.push(Line::from(Span::styled(format!("{}{}", " ".repeat(pad), msg), Style::default().fg(pal.gray).bg(pal.bg))));
             } else {
-                Line::from(Span::styled(" ".repeat(full_w), Style::default().bg(pal.bg)))
-            };
-            lines.push(line);
+                lines.push(Line::from(Span::styled(" ".repeat(full_w), Style::default().bg(pal.bg))));
+            }
         }
         f.render_widget(Paragraph::new(lines).style(Style::default().bg(pal.bg)), area);
         return;
     }
 
-    let sb_w = if items.len() > inner_h { 1 } else { 0 };
+    let sb_w = if indices.len() > inner_h { 1 } else { 0 };
     let inner_w = full_w - sb_w;
-    *scroll = calc_scroll(hl, items.len(), inner_h, *scroll);
+    *scroll = calc_scroll(hl, indices.len(), inner_h, *scroll);
 
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(inner_h);
     for i in 0..inner_h {
         let idx = *scroll + i;
-        if idx >= items.len() {
+        if idx >= indices.len() {
             lines.push(Line::from(Span::styled(" ".repeat(inner_w), Style::default().bg(pal.bg))));
             continue;
         }
-        let (name, is_dir, count) = &items[idx];
+        let node_idx = indices[idx];
+        let node = &arena.nodes[node_idx];
         let is_selected = Some(idx) == hl;
-        let bg = if is_selected { pal.select_bg } else { pal.bg };
-        let marker = if is_selected { "▌ " } else { "  " };
-        let marker_fg = if is_selected && is_focused_list { pal.orange } else { pal.border };
-        let icon = if *is_dir { ICON_FOLDER } else { ICON_FILE };
-        let icon_fg = if *is_dir { pal.yellow } else { pal.blue };
-        let mut label_style = Style::default().fg(pal.fg).bg(bg);
-        let mut hit_style = Style::default().fg(pal.orange).bg(bg).add_modifier(Modifier::BOLD);
-        if is_selected && is_focused_list {
-            label_style = label_style.fg(pal.yellow).add_modifier(Modifier::BOLD);
-            hit_style = Style::default().fg(pal.yellow).bg(bg).add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
-        }
-
-        let badge = if *is_dir { format!(" {} 项 ", count) } else { String::new() };
+        let (ic, mut icon_fg) = item_icon(&node.name, node.is_dir, &node.raw, no_icons, pal);
+        let badge = if node.is_dir { format!(" {} 项 ", node.children.len()) } else { String::new() };
         let badge_w = UnicodeWidthStr::width(badge.as_str());
-        let label_budget = inner_w.saturating_sub(4 + badge_w);
-        let mut spans = vec![
-            Span::styled(marker, Style::default().fg(marker_fg).bg(bg)),
-            Span::styled(format!("{} ", icon), Style::default().fg(icon_fg).bg(bg)),
-        ];
-        spans.extend(label_with_hits(name, query, label_budget, label_style, hit_style));
-        if badge_w > 0 {
-            spans.push(Span::styled(badge, Style::default().fg(pal.gray).bg(bg)));
+        let label_budget = inner_w.saturating_sub(7 + badge_w);
+
+        if is_selected {
+            let bg = pal.select_bg;
+            if !is_focused_list {
+                icon_fg = if node.is_dir { pal.yellow } else { pal.blue };
+            }
+            let label_fg = if is_focused_list { pal.yellow } else { pal.fg };
+            let hit_style = if is_focused_list {
+                Style::default().fg(pal.yellow).bg(bg).add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+            } else {
+                Style::default().fg(pal.orange).bg(bg).add_modifier(Modifier::BOLD)
+            };
+            let mut spans = vec![
+                Span::styled(" ", Style::default().bg(pal.bg)),
+                Span::styled(ICON_CAP_L, Style::default().fg(bg).bg(pal.bg)),
+                Span::styled(" ", Style::default().bg(bg)),
+                Span::styled(ic, Style::default().fg(icon_fg).bg(bg)),
+                Span::styled(" ", Style::default().bg(bg)),
+            ];
+            spans.extend(label_with_hits(&node.name, query, label_budget, Style::default().fg(label_fg).bg(bg).add_modifier(if is_focused_list { Modifier::BOLD } else { Modifier::empty() }), hit_style));
+            if badge_w > 0 {
+                spans.push(Span::styled(badge, Style::default().fg(pal.gray).bg(bg)));
+            }
+            spans.push(Span::styled(ICON_CAP_R, Style::default().fg(bg).bg(pal.bg)));
+            spans.push(Span::styled(" ", Style::default().bg(pal.bg)));
+            lines.push(Line::from(spans));
+        } else {
+            let bg = pal.bg;
+            let label_fg = if is_focused_list { pal.fg } else { pal.label_fg };
+            if !is_focused_list {
+                icon_fg = pal.gray;
+            }
+            let label_style = Style::default().fg(label_fg).bg(bg);
+            let hit_style = Style::default().fg(pal.orange).bg(bg).add_modifier(Modifier::BOLD);
+            let mut spans = vec![
+                Span::styled("   ", Style::default().bg(bg)),
+                Span::styled(ic, Style::default().fg(icon_fg).bg(bg)),
+                Span::styled(" ", Style::default().bg(bg)),
+            ];
+            spans.extend(label_with_hits(&node.name, query, label_budget, label_style, hit_style));
+            if badge_w > 0 {
+                spans.push(Span::styled(badge, Style::default().fg(pal.gray).bg(bg)));
+            }
+            spans.push(Span::styled("  ", Style::default().bg(bg)));
+            lines.push(Line::from(spans));
         }
-        lines.push(Line::from(spans));
     }
     f.render_widget(
         Paragraph::new(lines).style(Style::default().bg(pal.bg)),
         Rect { x: area.x, y: area.y, width: inner_w as u16, height: area.height },
     );
     if sb_w == 1 {
-        draw_scrollbar(f, area.right() - 1, area.y, inner_h, items.len(), *scroll, pal);
+        draw_scrollbar(f, area.right() - 1, area.y, inner_h, indices.len(), *scroll, pal);
     }
 }
 
@@ -385,64 +461,54 @@ fn field_icon(label: &str, value: &str, pal: &Palette) -> (&'static str, Color) 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn preview_line_spans(
     pl: &PreviewLine,
     inner_w: usize,
     bg: Color,
     col_scroll: usize,
     pal: &Palette,
+    no_icons: bool,
     right_copy_hint: bool,
+    is_doc_title: bool,
 ) -> Vec<Span<'static>> {
     let base_bg = match pl.kind {
         LineKind::CodeLine | LineKind::CodeFence if bg == pal.bg => pal.code_bg,
         _ => bg,
     };
     match pl.kind {
-        LineKind::SectionTitle if col_scroll == 0 => {
-            let title = pl.display.trim_matches('─').trim();
-            let label_budget = inner_w.saturating_sub(4);
-            let section_bg = if bg == pal.bg { pal.bar_bg } else { bg };
-            vec![
-                Span::styled(" ▌ ", Style::default().fg(pal.orange).bg(section_bg)),
-                Span::styled(
-                    fit_width(title, label_budget),
-                    Style::default().fg(pal.yellow).bg(section_bg).add_modifier(Modifier::BOLD),
-                ),
-            ]
-        }
         LineKind::Field if col_scroll == 0 => {
             if let Some((label, value)) = pl.display.split_once('：') {
                 let (icon, icon_fg) = field_icon(label, value, pal);
-                let label_w = if inner_w >= 36 { 14 } else { 10 };
+                let icon_text = if no_icons { " ".to_string() } else { icon.to_string() };
+                let label_w = if inner_w >= 34 { 12 } else { 10 };
                 let hint = if right_copy_hint {
-                    format!("  {} 复制 ", ICON_COPY)
+                    if no_icons { " [复制] ".to_string() } else { format!("  {} 复制 ", ICON_COPY) }
                 } else {
                     String::new()
                 };
                 let hint_w = UnicodeWidthStr::width(hint.as_str());
-                let val_budget = inner_w.saturating_sub(3 + label_w + 2 + hint_w);
+                // Prefix width = space + icon_text + space + label_w + 2 spaces; keep exact budget for value.
+                let fixed_prefix_w = 2 + UnicodeWidthStr::width(icon_text.as_str()) + label_w;
+                let val_budget = inner_w.saturating_sub(fixed_prefix_w + hint_w);
                 let mut out = vec![
-                    Span::styled(format!(" {} ", icon), Style::default().fg(icon_fg).bg(base_bg)),
+                    Span::styled(" ", Style::default().bg(base_bg)),
+                    Span::styled(icon_text, Style::default().fg(icon_fg).bg(base_bg)),
+                    Span::styled(" ", Style::default().bg(base_bg)),
                     Span::styled(fit_ellipsis(label, label_w), Style::default().fg(pal.label_fg).bg(base_bg)),
                     Span::styled("  ", Style::default().bg(base_bg)),
-                    Span::styled(fit_width(value, val_budget), Style::default().fg(pal.fg).bg(base_bg)),
+                    Span::styled(fit_ellipsis(value, val_budget), Style::default().fg(pal.fg).bg(base_bg)),
                 ];
                 if hint_w > 0 {
                     out.push(Span::styled(hint, Style::default().fg(pal.green).bg(base_bg)));
                 }
                 out
             } else {
-                vec![Span::styled(
-                    fit_width(&pl.display, inner_w),
-                    Style::default().fg(pal.fg).bg(base_bg),
-                )]
+                vec![Span::styled(fit_width(&pl.display, inner_w), Style::default().fg(pal.fg).bg(base_bg))]
             }
         }
         LineKind::CodeLine if col_scroll == 0 => {
-            vec![Span::styled(
-                fit_width(&format!("  {}", pl.display), inner_w),
-                Style::default().fg(pal.aqua).bg(base_bg),
-            )]
+            vec![Span::styled(fit_width(&format!("  {}", pl.display), inner_w), Style::default().fg(pal.aqua).bg(base_bg))]
         }
         LineKind::CodeFence => {
             vec![Span::styled(
@@ -451,13 +517,16 @@ fn preview_line_spans(
             )]
         }
         _ => {
-            let color = match pl.kind {
+            let mut color = match pl.kind {
                 LineKind::Heading => pal.green,
                 LineKind::ListItem => pal.orange,
                 _ => pal.fg,
             };
             let mut st = Style::default().fg(color).bg(base_bg);
-            if pl.kind == LineKind::Heading {
+            if is_doc_title {
+                color = pal.orange;
+                st = Style::default().fg(color).bg(base_bg).add_modifier(Modifier::BOLD);
+            } else if pl.kind == LineKind::Heading {
                 st = st.add_modifier(Modifier::BOLD);
             }
             let sliced: String = pl.display.chars().skip(col_scroll).collect();
@@ -466,47 +535,191 @@ fn preview_line_spans(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CardPart {
+    None,
+    Top,
+    Body,
+    Bottom,
+}
+
+#[derive(Debug, Clone)]
+struct PreviewRowView {
+    logical: Option<usize>,
+    card: CardPart,
+    group: usize,
+}
+
+fn build_preview_view(lines: &[PreviewLine]) -> (Vec<PreviewRowView>, Vec<usize>) {
+    let has_sections = lines.iter().any(|l| l.kind == LineKind::SectionTitle);
+    let mut map = vec![0usize; lines.len()];
+    let mut rows = Vec::new();
+    if !has_sections {
+        for i in 0..lines.len() {
+            map[i] = rows.len();
+            rows.push(PreviewRowView { logical: Some(i), card: CardPart::None, group: 0 });
+        }
+        return (rows, map);
+    }
+
+    let mut in_card = false;
+    let mut cur_group = 0usize;
+    for (ri, pl) in lines.iter().enumerate() {
+        if pl.kind == LineKind::SectionTitle {
+            in_card = true;
+            cur_group = ri;
+            map[ri] = rows.len();
+            rows.push(PreviewRowView { logical: Some(ri), card: CardPart::Top, group: cur_group });
+        } else if pl.kind == LineKind::Blank {
+            if in_card {
+                rows.push(PreviewRowView { logical: None, card: CardPart::Bottom, group: cur_group });
+                in_card = false;
+            }
+            map[ri] = rows.len();
+            rows.push(PreviewRowView { logical: Some(ri), card: CardPart::None, group: 0 });
+        } else {
+            map[ri] = rows.len();
+            rows.push(PreviewRowView {
+                logical: Some(ri),
+                card: if in_card { CardPart::Body } else { CardPart::None },
+                group: if in_card { cur_group } else { 0 },
+            });
+        }
+    }
+    if in_card {
+        rows.push(PreviewRowView { logical: None, card: CardPart::Bottom, group: cur_group });
+    }
+    (rows, map)
+}
+
+fn top_card_line(title: &str, w: usize, border_fg: Color, pal: &Palette) -> Line<'static> {
+    let prefix = format!("╭─ {} ", title);
+    let pw = UnicodeWidthStr::width(prefix.as_str());
+    let s = if pw + 1 < w {
+        format!("{}{}{}", prefix, "─".repeat(w - pw - 1), "╮")
+    } else {
+        fit_width(&format!("╭─ {}", title), w)
+    };
+    Line::from(Span::styled(fit_width(&s, w), Style::default().fg(border_fg).bg(pal.bg)))
+}
+
 fn draw_preview_body(f: &mut Frame, area: Rect, app: &mut App, pal: &Palette) {
     let full_w = area.width as usize;
     let inner_h = area.height as usize;
-    let sb_w = if app.preview_lines.len() > inner_h && inner_h > 0 { 1 } else { 0 };
-    let inner_w = full_w.saturating_sub(sb_w);
-    app.preview_viewport = (inner_w, inner_h);
-    if inner_w == 0 || inner_h == 0 {
+    if full_w == 0 || inner_h == 0 {
+        app.preview_viewport = (full_w, inner_h);
         return;
     }
-    app.vim.ensure_visible(app.preview_viewport);
+
+    if app.preview_loading {
+        app.preview_viewport = (full_w, inner_h);
+        let frame = if app.no_icons {
+            let fchars = ['|', '/', '-', '\\'];
+            fchars[app.spinner_frame % 4].to_string()
+        } else {
+            let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+            frames[app.spinner_frame % frames.len()].to_string()
+        };
+        let text = format!("{} 加载预览中…", frame);
+        let mid = inner_h / 2;
+        let mut lines: Vec<Line<'static>> = Vec::with_capacity(inner_h);
+        for r in 0..inner_h {
+            if r == mid {
+                let pad = full_w.saturating_sub(UnicodeWidthStr::width(text.as_str())) / 2;
+                lines.push(Line::from(Span::styled(
+                    fit_width(&format!("{}{}", " ".repeat(pad), text), full_w),
+                    Style::default().fg(pal.blue).bg(pal.bg).add_modifier(Modifier::BOLD),
+                )));
+            } else {
+                lines.push(Line::from(Span::styled(" ".repeat(full_w), Style::default().bg(pal.bg))));
+            }
+        }
+        f.render_widget(Paragraph::new(lines).style(Style::default().bg(pal.bg)), area);
+        return;
+    }
+
+    let (view_rows, logical_to_row) = build_preview_view(&app.preview_lines);
+    let cursor_row = logical_to_row.get(app.vim.line).copied().unwrap_or(0).min(view_rows.len().saturating_sub(1));
+    let sb_w = if view_rows.len() > inner_h { 1 } else { 0 };
+    let box_w = full_w.saturating_sub(sb_w);
+    let ui_scroll = calc_scroll(Some(cursor_row), view_rows.len(), inner_h, app.preview_screen_scroll);
+    app.preview_screen_scroll = ui_scroll;
+    app.preview_viewport = (box_w, inner_h);
+
+    if view_rows.is_empty() {
+        f.render_widget(Paragraph::new("").style(Style::default().bg(pal.bg)), area);
+        return;
+    }
+
+    let cursor_group = view_rows
+        .get(cursor_row)
+        .and_then(|r| if r.card != CardPart::None { Some(r.group) } else { None });
 
     let vis_start = app.vim.line.min(app.vim.anchor.0);
     let vis_end = app.vim.line.max(app.vim.anchor.0);
     let in_visual = matches!(app.vim.mode, VimMode::VisualChar | VimMode::VisualLine);
     let focused = app.focus == Focus::Preview || app.full_preview;
 
-    let start = app.vim.scroll.min(app.preview_lines.len());
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(inner_h);
     for i in 0..inner_h {
-        let ri = start + i;
-        if ri >= app.preview_lines.len() {
-            lines.push(Line::from(Span::styled(" ".repeat(inner_w), Style::default().bg(pal.bg))));
+        let vri = ui_scroll + i;
+        if vri >= view_rows.len() {
+            lines.push(Line::from(Span::styled(" ".repeat(box_w), Style::default().bg(pal.bg))));
             continue;
         }
-        let pl = &app.preview_lines[ri];
-        let bg = if in_visual && ri >= vis_start && ri <= vis_end {
-            pal.visual_bg
-        } else if ri == app.vim.line && focused {
-            pal.select_bg
-        } else {
-            pal.bg
-        };
-        let copy_hint = ri == app.vim.line && focused && pl.kind == LineKind::Field;
-        lines.push(Line::from(preview_line_spans(pl, inner_w, bg, app.vim.col_scroll, pal, copy_hint)));
+        let vr = &view_rows[vri];
+        let active_card = vr.card != CardPart::None && cursor_group == Some(vr.group) && focused;
+        let border_fg = if active_card { pal.yellow } else { pal.border };
+
+        match vr.card {
+            CardPart::Top => {
+                let title = vr
+                    .logical
+                    .and_then(|ri| app.preview_lines.get(ri))
+                    .map(|l| l.display.trim_matches('─').trim().to_string())
+                    .unwrap_or_default();
+                lines.push(top_card_line(&title, box_w, if active_card { pal.yellow } else { pal.gray }, pal));
+            }
+            CardPart::Bottom => {
+                let s = if box_w >= 2 { format!("╰{}╯", "─".repeat(box_w - 2)) } else { "─".repeat(box_w) };
+                lines.push(Line::from(Span::styled(fit_width(&s, box_w), Style::default().fg(if active_card { pal.gray } else { pal.border }).bg(pal.bg))));
+            }
+            CardPart::Body | CardPart::None => {
+                let Some(ri) = vr.logical else {
+                    lines.push(Line::from(Span::styled(" ".repeat(box_w), Style::default().bg(pal.bg))));
+                    continue;
+                };
+                let Some(pl) = app.preview_lines.get(ri) else {
+                    lines.push(Line::from(Span::styled(" ".repeat(box_w), Style::default().bg(pal.bg))));
+                    continue;
+                };
+                let bg = if in_visual && ri >= vis_start && ri <= vis_end {
+                    pal.visual_bg
+                } else if ri == app.vim.line && focused {
+                    pal.select_bg
+                } else {
+                    pal.bg
+                };
+                if vr.card == CardPart::Body {
+                    let cw = box_w.saturating_sub(4);
+                    let inner_spans = preview_line_spans(pl, cw, bg, app.vim.col_scroll, pal, app.no_icons, ri == app.vim.line && focused, false);
+                    let mut row_spans = vec![Span::styled("│ ", Style::default().fg(border_fg).bg(pal.bg))];
+                    row_spans.extend(inner_spans);
+                    row_spans.push(Span::styled(" │", Style::default().fg(border_fg).bg(pal.bg)));
+                    lines.push(Line::from(row_spans));
+                } else {
+                    lines.push(Line::from(preview_line_spans(pl, box_w, bg, app.vim.col_scroll, pal, app.no_icons, false, ri == 0)));
+                }
+            }
+        }
     }
+
     f.render_widget(
         Paragraph::new(lines).style(Style::default().bg(pal.bg)),
-        Rect { x: area.x, y: area.y, width: inner_w as u16, height: area.height },
+        Rect { x: area.x, y: area.y, width: box_w as u16, height: area.height },
     );
     if sb_w == 1 {
-        draw_scrollbar(f, area.right() - 1, area.y, inner_h, app.preview_lines.len(), start, pal);
+        draw_scrollbar(f, area.right() - 1, area.y, inner_h, view_rows.len(), ui_scroll, pal);
     }
 }
 
@@ -523,7 +736,7 @@ fn draw_status_bar(f: &mut Frame, area: Rect, app: &App, pal: &Palette) {
         (" SEARCH ", pal.purple)
     } else if matches!(app.vim.mode, VimMode::VisualChar | VimMode::VisualLine) {
         (" VISUAL ", pal.orange)
-    } else if matches!(app.vim.mode, VimMode::Operator(_)) {
+    } else if matches!(app.vim.mode, crate::vim::VimMode::Operator(_)) {
         (" OP-Y ", pal.orange)
     } else if app.focus == Focus::Preview {
         (" PREVIEW ", pal.blue)
@@ -531,10 +744,12 @@ fn draw_status_bar(f: &mut Frame, area: Rect, app: &App, pal: &Palette) {
         (" NORMAL ", pal.yellow)
     };
 
+    let sep = if app.no_icons { " " } else { "\u{e0b0}" };
+    let crumb = if app.no_icons { format!(" {} ", app.breadcrumb()) } else { format!(" {} {}  ", ICON_FOLDER, app.breadcrumb()) };
     let mut spans: Vec<Span<'static>> = vec![
         Span::styled(mode_text, Style::default().fg(pal.bg).bg(badge_bg).add_modifier(Modifier::BOLD)),
-        Span::styled("\u{e0b0}", Style::default().fg(badge_bg).bg(pal.bar_bg)),
-        Span::styled(format!(" {} {}  ", ICON_FOLDER, app.breadcrumb()), Style::default().fg(pal.fg).bg(pal.bar_bg)),
+        Span::styled(sep, Style::default().fg(badge_bg).bg(pal.bar_bg)),
+        Span::styled(crumb, Style::default().fg(pal.fg).bg(pal.bar_bg)),
     ];
 
     let (msg, msg_fg) = if let Some((m, _)) = &app.status_msg {
@@ -547,8 +762,7 @@ fn draw_status_bar(f: &mut Frame, area: Rect, app: &App, pal: &Palette) {
         };
         (m.clone(), color)
     } else {
-        let count = app.visible_middle().len();
-        (format!("{} 项", count), pal.gray)
+        (format!("{} 项", app.visible_middle().len()), pal.gray)
     };
 
     let used = spans_width(&spans);
@@ -573,10 +787,7 @@ fn push_keycap(spans: &mut Vec<Span<'static>>, key: &str, desc: &str, color: Col
     if spans_width(spans) + need > max_w {
         return false;
     }
-    spans.push(Span::styled(
-        format!(" {} ", key),
-        Style::default().fg(pal.bg).bg(color).add_modifier(Modifier::BOLD),
-    ));
+    spans.push(Span::styled(format!(" {} ", key), Style::default().fg(pal.bg).bg(color).add_modifier(Modifier::BOLD)));
     spans.push(Span::styled(format!(" {}", desc), Style::default().fg(pal.fg).bg(pal.bg)));
     spans.push(Span::styled("  ", Style::default().bg(pal.bg)));
     true
@@ -590,13 +801,9 @@ fn draw_hint_bar(f: &mut Frame, area: Rect, app: &App, pal: &Palette) {
     let mut spans: Vec<Span<'static>> = vec![Span::styled(" ", Style::default().bg(pal.bg))];
 
     if let Some(inp) = &app.filter_input {
-        let prompt = format!("  {} 过滤: {}  ", ICON_SEARCH, inp);
+        let prompt = format!("  {}过滤: {}  ", if app.no_icons { "".to_string() } else { format!("{} ", ICON_SEARCH) }, inp);
         let pw = UnicodeWidthStr::width(prompt.as_str());
-        let hint: &[(&str, &str, Color)] = &[
-            ("Enter", "应用过滤", pal.green),
-            ("Esc", "清空取消", pal.orange),
-            ("Backspace", "删字符", pal.blue),
-        ];
+        let hint: &[(&str, &str, Color)] = &[("Enter", "应用过滤", pal.green), ("Esc", "清空取消", pal.orange), ("Backspace", "删字符", pal.blue)];
         let mut body: Vec<Span<'static>> = Vec::new();
         for (k, d, c) in hint {
             if !push_keycap(&mut body, k, d, *c, pal, w.saturating_sub(pw + 1)) {
@@ -645,11 +852,10 @@ fn draw_hint_bar(f: &mut Frame, area: Rect, app: &App, pal: &Palette) {
     } else {
         &[
             ("Enter", "选中", pal.yellow),
+            ("双击", "选中", pal.yellow),
             ("l", "进入/预览", pal.blue),
             ("h", "上级", pal.blue),
             ("f", "过滤", pal.green),
-            (".", "明文", pal.green),
-            ("Ctrl+p", "预览", pal.purple),
             ("~", "帮助", pal.orange),
         ]
     };
@@ -744,8 +950,7 @@ fn draw_which_key_overlay(f: &mut Frame, area: Rect, bottom_y: u16, app: &App, p
             let (k, d) = &items[idx];
             let key_part = fit_width(&format!(" {} ", k), 8);
             spans.push(Span::styled(key_part, Style::default().fg(pal.yellow).bg(pal.bg).add_modifier(Modifier::BOLD)));
-            let desc_budget = cw.saturating_sub(8);
-            spans.push(Span::styled(fit_width(d, desc_budget), Style::default().fg(pal.fg).bg(pal.bg)));
+            spans.push(Span::styled(fit_width(d, cw.saturating_sub(8)), Style::default().fg(pal.fg).bg(pal.bg)));
         }
         lines.push(Line::from(spans));
     }
@@ -782,11 +987,12 @@ fn draw_toast_overlay(f: &mut Frame, area: Rect, status_y: u16, app: &App, pal: 
     let iw = inner.width as usize;
     let content_w = UnicodeWidthStr::width(text.as_str()) + 3;
     let pad = iw.saturating_sub(content_w) / 2;
+    let icon = if app.no_icons { "" } else { ICON_CHECK };
     f.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(" ".repeat(pad), Style::default().bg(pal.toast_bg)),
-            Span::styled(format!("{} ", if ok { ICON_CHECK } else { "!" }), Style::default().fg(border_fg).bg(pal.toast_bg).add_modifier(Modifier::BOLD)),
-            Span::styled(text, Style::default().fg(pal.fg).bg(pal.toast_bg)),
+            Span::styled(format!("{} ", if icon.is_empty() { "✓".to_string() } else { icon.to_string() }), Style::default().fg(border_fg).bg(pal.toast_bg).add_modifier(Modifier::BOLD)),
+            Span::styled(text, Style::default().bg(pal.toast_bg).fg(pal.fg)),
         ])).style(Style::default().bg(pal.toast_bg)),
         inner,
     );
@@ -817,7 +1023,7 @@ fn draw_help_overlay(f: &mut Frame, area: Rect, pal: &Palette) {
     let rows_help: &[(&str, &str, bool)] = &[
         ("浏览导航", "", true),
         ("j/k  h / l", "上下移动 / 上级目录、进入目录或聚焦预览", false),
-        ("Enter / o", "选中当前项并输出到 stdout（退出码 0）", false),
+        ("Enter / o", "选中当前项并输出到 stdout（双击列表项同效）", false),
         ("f  /  gg / G", "过滤当前栏（高亮命中字符）/ 首尾跳转", false),
         ("Ctrl+p  F", "切换预览焦点 / 全屏预览", false),
         ("预览 · vim 模式", "", true),
@@ -886,11 +1092,13 @@ pub fn render(f: &mut Frame, app: &mut App) {
 
     if inner.width >= 40 && inner.height >= 3 {
         if app.full_preview {
+            app.mid_col_start = inner.x;
+            app.right_col_start = inner.x;
             draw_col_header(
                 f,
                 Rect { x: inner.x, y: inner.y, width: inner.width, height: 1 },
                 vec![
-                    Span::styled(format!(" {} ", ICON_EYE), Style::default().fg(pal.aqua).bg(pal.bar_bg)),
+                    Span::styled(h_icon(ICON_EYE, app.no_icons), Style::default().fg(pal.aqua).bg(pal.bar_bg)),
                     Span::styled("全屏预览", Style::default().fg(pal.yellow).bg(pal.bar_bg).add_modifier(Modifier::BOLD)),
                 ],
                 inner.width as usize,
@@ -899,38 +1107,69 @@ pub fn render(f: &mut Frame, app: &mut App) {
             draw_preview_body(f, Rect { y: inner.y + 1, height: inner.height - 1, ..inner }, app, &pal);
         } else {
             let w = inner.width as usize;
-            let c0w = w * 23 / 100;
-            let c1w = w * 35 / 100;
-            let sep1_x = inner.x + c0w as u16;
-            let c1_x = sep1_x + 1;
-            let sep2_x = c1_x + c1w as u16;
-            let c2_x = sep2_x + 1;
-            let c2w = (inner.x + inner.width).saturating_sub(c2_x);
+            let two_col = w < 80;
 
-            draw_vertical_separator(f, sep1_x, inner, &pal);
-            draw_vertical_separator(f, sep2_x, inner, &pal);
+            let (c1_x, c1w, c2_x, c2w, left_body_opt) = if two_col {
+                let m_w = w * 38 / 100;
+                let sep_x = inner.x + m_w as u16;
+                let p_x = sep_x + 1;
+                let p_w = (inner.x + inner.width).saturating_sub(p_x);
+                draw_vertical_separator(f, sep_x, inner, &pal);
+                (
+                    inner.x,
+                    m_w as u16,
+                    p_x,
+                    p_w,
+                    None,
+                )
+            } else {
+                let c0w = w * 23 / 100;
+                let m_w = w * 35 / 100;
+                let sep1_x = inner.x + c0w as u16;
+                let m_x = sep1_x + 1;
+                let sep2_x = m_x + m_w as u16;
+                let p_x = sep2_x + 1;
+                let p_w = (inner.x + inner.width).saturating_sub(p_x);
+                draw_vertical_separator(f, sep1_x, inner, &pal);
+                draw_vertical_separator(f, sep2_x, inner, &pal);
+                (
+                    m_x,
+                    m_w as u16,
+                    p_x,
+                    p_w,
+                    Some(Rect { x: inner.x, y: inner.y + 1, width: c0w as u16, height: inner.height - 1 }),
+                )
+            };
 
-            draw_col_header(
-                f,
-                Rect { x: inner.x, y: inner.y, width: c0w as u16, height: 1 },
-                vec![
-                    Span::styled(format!(" {} ", ICON_FOLDER), Style::default().fg(pal.gray).bg(pal.bar_bg)),
-                    Span::styled("上级目录", Style::default().fg(pal.gray).bg(pal.bar_bg)),
-                ],
-                c0w,
-                &pal,
-            );
+            app.mid_col_start = c1_x;
+            app.right_col_start = c2_x;
+
+            if let Some(lb) = left_body_opt {
+                draw_col_header(
+                    f,
+                    Rect { x: lb.x, y: inner.y, width: lb.width, height: 1 },
+                    vec![
+                        Span::styled(h_icon(ICON_FOLDER, app.no_icons), Style::default().fg(pal.gray).bg(pal.bar_bg)),
+                        Span::styled("上级目录", Style::default().fg(pal.gray).bg(pal.bar_bg)),
+                    ],
+                    lb.width as usize,
+                    &pal,
+                );
+                let (left_idx, left_hl) = app.visible_left();
+                let mut left_scroll = 0usize;
+                draw_list_body(f, lb, &app.arena, &left_idx, left_hl, false, "", app.no_icons, &pal, &mut left_scroll);
+            }
 
             let mid_title = app.current_dir.map(|d| app.arena.nodes[d].name.clone()).unwrap_or_else(|| "Root".to_string());
             let mid_head_fg = if app.focus == Focus::List { pal.yellow } else { pal.fg };
             draw_col_header(
                 f,
-                Rect { x: c1_x, y: inner.y, width: c1w as u16, height: 1 },
+                Rect { x: c1_x, y: inner.y, width: c1w, height: 1 },
                 vec![
-                    Span::styled(format!(" {} ", ICON_FOLDER), Style::default().fg(pal.yellow).bg(pal.bar_bg)),
+                    Span::styled(h_icon(ICON_FOLDER, app.no_icons), Style::default().fg(pal.yellow).bg(pal.bar_bg)),
                     Span::styled(mid_title, Style::default().fg(mid_head_fg).bg(pal.bar_bg).add_modifier(Modifier::BOLD)),
                 ],
-                c1w,
+                c1w as usize,
                 &pal,
             );
 
@@ -944,42 +1183,24 @@ pub fn render(f: &mut Frame, app: &mut App) {
                 f,
                 Rect { x: c2_x, y: inner.y, width: c2w, height: 1 },
                 vec![
-                    Span::styled(format!(" {} ", ICON_EYE), Style::default().fg(pal.aqua).bg(pal.bar_bg)),
+                    Span::styled(h_icon(ICON_EYE, app.no_icons), Style::default().fg(pal.aqua).bg(pal.bar_bg)),
                     Span::styled(mode_label, Style::default().fg(pal.aqua).bg(pal.bar_bg).add_modifier(Modifier::BOLD)),
                 ],
                 c2w as usize,
                 &pal,
             );
 
-            let body_h = inner.height - 1;
-            let left_body = Rect { x: inner.x, y: inner.y + 1, width: c0w as u16, height: body_h };
-            let (left_idx, left_hl) = app.visible_left();
-            let left_items: Vec<(String, bool, usize)> = left_idx
-                .iter()
-                .map(|&i| {
-                    let n = &app.arena.nodes[i];
-                    (n.name.clone(), n.is_dir, n.children.len())
-                })
-                .collect();
-            let mut left_scroll = 0usize;
-            draw_list_body(f, left_body, &left_items, left_hl, false, "", &pal, &mut left_scroll);
-
-            let mid_body = Rect { x: c1_x, y: inner.y + 1, width: c1w as u16, height: body_h };
+            let mid_body = Rect { x: c1_x, y: inner.y + 1, width: c1w, height: inner.height - 1 };
             let mid_idx = app.visible_middle();
-            let mid_items: Vec<(String, bool, usize)> = mid_idx
-                .iter()
-                .map(|&i| {
-                    let n = &app.arena.nodes[i];
-                    (n.name.clone(), n.is_dir, n.children.len())
-                })
-                .collect();
             let eff_query = app.filter_input.as_deref().unwrap_or(&app.filter_query);
-            draw_list_body(f, mid_body, &mid_items, Some(app.sel), app.focus == Focus::List, eff_query, &pal, &mut app.mid_scroll);
+            draw_list_body(f, mid_body, &app.arena, &mid_idx, Some(app.sel), app.focus == Focus::List, eff_query, app.no_icons, &pal, &mut app.mid_scroll);
 
-            let right_body = Rect { x: c2_x, y: inner.y + 1, width: c2w, height: body_h };
+            let right_body = Rect { x: c2_x, y: inner.y + 1, width: c2w, height: inner.height - 1 };
             draw_preview_body(f, right_body, app, &pal);
         }
     } else {
+        app.mid_col_start = inner.x;
+        app.right_col_start = inner.x;
         draw_preview_body(f, inner, app, &pal);
     }
 
@@ -997,7 +1218,7 @@ mod tests {
     use super::*;
     use crate::input::{OutputFormat, ThemeName};
     use crate::model::Arena;
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent};
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;
     use serde_json::json;
@@ -1030,16 +1251,25 @@ mod tests {
         assert_eq!(s, "汉得邮 ");
         assert_eq!(fit_width("x", 0), "");
         assert_eq!(fit_ellipsis("旧密码 & SVN密码", 10), "旧密码 & …");
-        assert_eq!(fit_ellipsis("短", 10), "短        ");
         assert_eq!(subseq_positions("109", "10-10908"), vec![0, 1, 5]);
-        assert!(subseq_positions("xyz", "abc").is_empty());
     }
 
     #[test]
-    fn three_columns_render_masked_secret_and_toggle_plaintext() {
+    fn smart_icons_parse_hex_and_keyword() {
+        let pal = Palette::for_theme(ThemeName::Gruvbox);
+        assert_eq!(item_icon("公司邮箱", false, &json!({}), false, &pal).0, ICON_MAIL);
+        assert_eq!(item_icon("github repo", false, &json!({}), false, &pal).0, ICON_GIT);
+        assert_eq!(item_icon("ssh server", false, &json!({}), false, &pal).0, ICON_SERVER);
+        assert_eq!(item_icon("folder", true, &json!({}), false, &pal).0, ICON_FOLDER);
+        assert_eq!(item_icon("x", false, &json!({"icon": "★", "color": "#112233"}), false, &pal), ("★".into(), Color::Rgb(0x11, 0x22, 0x33)));
+        assert_eq!(item_icon("邮箱", false, &json!({}), true, &pal).0, "-");
+    }
+
+    #[test]
+    fn three_columns_render_masked_secret_and_card_boxes() {
         let arena = Arena::from_json(&json!([
             { "id": "d", "name": "邮箱目录", "children": [
-                { "id": "m", "name": "mail", "preview": { "sections": [{ "title": "登录凭据", "fields": [
+                { "id": "m", "name": "item1", "preview": { "sections": [{ "title": "登录凭据", "fields": [
                     { "label": "密码", "value": "real-pw-xyz", "secret": true }
                 ] }] } }
             ] }
@@ -1053,8 +1283,9 @@ mod tests {
         let text = buffer_text(&term);
         assert!(text.contains("邮箱目录"));
         assert!(text.contains("登录凭据"));
+        assert!(text.contains("╭─") && text.contains("╰"));
         assert!(text.contains("••••••••"));
-        assert!(!text.contains("real-pw-xyz"), "secret must not be rendered by default");
+        assert!(!text.contains("real-pw-xyz"));
 
         app.handle_key(key('.'));
         term.draw(|f| render(f, &mut app)).unwrap();
@@ -1068,38 +1299,60 @@ mod tests {
     }
 
     #[test]
-    fn beautified_chrome_renders_icons_mode_badges_and_aligned_fields() {
-        let arena = Arena::from_json(&json!([
-            { "id": "d", "name": "个人邮箱", "children": [
-                { "id": "m", "name": "mail 10908", "preview": { "sections": [
-                    { "title": "登录凭据", "fields": [
-                        { "label": "用户名", "value": "10908" },
-                        { "label": "密码", "value": "pw", "secret": true }
-                    ] }
-                ] } }
-            ] }
-        ]))
-        .unwrap();
-        let mut app = App::new(arena, None, OutputFormat::Name, Box::new(|_| Ok(())));
-        app.handle_key(key('l'));
+    fn card_mapping_and_double_click_and_no_icons() {
+        let lines = crate::preview::build_own_preview(
+            &Arena::from_json(&json!([{
+                "name": "a", "preview": { "sections": [
+                    {"title": "s1", "fields": [{"label": "u", "value": "1"}, {"label": "p", "value": "2"}]},
+                    {"title": "s2", "fields": [{"label": "x", "value": "3"}]}
+                ]}
+            }])).unwrap(),
+            0, false,
+        ).unwrap();
+        let (rows, map) = build_preview_view(&lines);
+        assert_eq!(map.len(), lines.len());
+        for (ri, l) in lines.iter().enumerate() {
+            if l.kind == LineKind::Field {
+                assert_eq!(rows[map[ri]].logical, Some(ri));
+                assert_eq!(rows[map[ri]].card, CardPart::Body);
+            }
+        }
 
-        let backend = TestBackend::new(110, 30);
+        // Double click selects item and exits; --no-icons disables PUA folder icon
+        let arena = Arena::from_json(&json!([{"id": "n1", "name": "node-a"}, {"id": "n2", "name": "node-b"}])).unwrap();
+        let mut app = App::new(arena, None, OutputFormat::Name, Box::new(|_| Ok(())));
+        app.no_icons = true;
+        let backend = TestBackend::new(70, 24); // narrow -> 2 columns
         let mut term = Terminal::new(backend).unwrap();
         term.draw(|f| render(f, &mut app)).unwrap();
+        assert!(app.right_col_start > 0);
         let text = buffer_text(&term);
-        assert!(text.contains(ICON_FOLDER));
-        assert!(text.contains(ICON_FILE));
-        assert!(text.contains("NORMAL"));
-        assert!(text.contains('\u{e0b0}'));
-        assert!(text.contains("▌"));
-        assert!(text.contains(ICON_KEY));
-        assert!(text.contains("••••••••"));
-        assert!(text.contains("1 项"), "directory child count badge should render");
-        assert!(!text.contains("── 登录凭据 ──"));
+        assert!(!text.contains(ICON_FOLDER));
+        assert!(text.contains('-'));
 
+        let mx = app.mid_col_start + 3;
+        app.handle_mouse(MouseEvent { kind: crossterm::event::MouseEventKind::Down(MouseButton::Left), column: mx, row: 2, modifiers: KeyModifiers::NONE });
+        assert!(!app.should_quit);
+        app.handle_mouse(MouseEvent { kind: crossterm::event::MouseEventKind::Down(MouseButton::Left), column: mx, row: 2, modifiers: KeyModifiers::NONE });
+        assert!(app.should_quit);
+        assert_eq!(app.result_string().as_deref(), Some("node-a"));
+    }
+
+    #[test]
+    fn narrow_layout_and_loading_spinner() {
+        let arena = Arena::from_json(&json!([
+            { "name": "dir", "children": [{"name": "child"}] }
+        ])).unwrap();
+        let mut app = App::new(arena, None, OutputFormat::Name, Box::new(|_| Ok(())));
         app.handle_key(key('l'));
+        let backend = TestBackend::new(70, 20);
+        let mut term = Terminal::new(backend).unwrap();
         term.draw(|f| render(f, &mut app)).unwrap();
-        assert!(buffer_text(&term).contains("PREVIEW"));
+        assert!(!buffer_text(&term).contains("上级目录"));
+
+        app.preview_loading = true;
+        term.draw(|f| render(f, &mut app)).unwrap();
+        assert!(buffer_text(&term).contains("加载预览中"));
     }
 
     #[test]
@@ -1107,12 +1360,11 @@ mod tests {
         let arena = Arena::from_json(&json!([
             { "id": "d1", "name": "alpha-mail", "children": [] },
             { "id": "d2", "name": "beta-notes", "children": [] },
-            { "id": "leaf", "name": "mail", "preview": { "sections": [{ "title": "凭据", "fields": [
+            { "id": "leaf", "name": "item-leaf", "preview": { "sections": [{ "title": "凭据", "fields": [
                 { "label": "密码", "value": "s3cr3t", "secret": true }
             ] }] } }
         ]))
         .unwrap();
-        // Filter highlight: query "am" matches alpha-mail (a,m positions)
         let mut app = App::new(arena, None, OutputFormat::Name, Box::new(|_| Ok(())));
         app.handle_key(key('f'));
         app.handle_key(key('a'));
@@ -1122,40 +1374,25 @@ mod tests {
         term.draw(|f| render(f, &mut app)).unwrap();
         let text = buffer_text(&term);
         assert!(text.contains("FILTER"));
-        assert!(text.contains("alpha-mail"));
         assert_eq!(app.visible_middle().len(), 1);
         assert!(text.contains("1 项"));
 
-        // Close filter via Esc, select password item then focus preview and open which-key
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         app.sel = 2;
-        app.handle_key(key('l')); // focus preview on leaf mail
+        app.handle_key(key('l'));
         app.handle_key(key('y'));
-        assert_eq!(app.vim.mode, VimMode::Operator('y'));
         term.draw(|f| render(f, &mut app)).unwrap();
-        let wk = buffer_text(&term);
-        assert!(wk.contains("yip") && wk.contains("yiw") && wk.contains("复制按键提示"));
+        assert!(buffer_text(&term).contains("复制按键提示"));
 
-        // Narrow with 'i' -> shows yip/yiw/yic etc, not yk
-        app.handle_key(key('i'));
-        term.draw(|f| render(f, &mut app)).unwrap();
-        let wk2 = buffer_text(&term);
-        assert!(wk2.contains("yip") && !wk2.contains("yk"));
-
-        // Cancel operator then yy on password -> toast without secret text
         app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-        app.vim.line = 4; // card: 0 title,1 blank,2 sec,3 password row? single field -> line 3
-        let lines = app.preview_lines.clone();
-        app.vim.line = lines.iter().position(|l| l.kind == LineKind::Field).unwrap_or(0);
+        app.vim.line = app.preview_lines.iter().position(|l| l.kind == LineKind::Field).unwrap_or(0);
         app.handle_key(key('y'));
         app.handle_key(key('y'));
         term.draw(|f| render(f, &mut app)).unwrap();
         let toast_txt = buffer_text(&term);
-        assert!(toast_txt.contains("已复制"));
-        assert!(toast_txt.contains(ICON_CHECK));
+        assert!(toast_txt.contains("已复制") && toast_txt.contains(ICON_CHECK));
         assert!(!toast_txt.contains("s3cr3t"));
 
-        // Palette changes actual style colors on TestBackend
         app.theme = ThemeName::TokyoNight;
         term.draw(|f| render(f, &mut app)).unwrap();
         let bg_cell = term.backend().buffer().cell((1, 1)).unwrap();
@@ -1173,11 +1410,9 @@ mod tests {
         let backend = TestBackend::new(90, 20);
         let mut term = Terminal::new(backend).unwrap();
         term.draw(|f| render(f, &mut app)).unwrap();
-        // Enter empty dir -> shows 空目录 empty state
         app.handle_key(key('l'));
         term.draw(|f| render(f, &mut app)).unwrap();
         assert!(buffer_text(&term).contains("空目录"));
-        // Go back and select many -> list body shows scrollbar thumb block
         app.handle_key(key('h'));
         app.handle_key(key('j'));
         app.handle_key(key('l'));

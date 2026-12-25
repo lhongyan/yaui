@@ -29,6 +29,7 @@ pub struct Cli {
     pub output_format: OutputFormat,
     pub preview_cmd: Option<String>,
     pub theme: ThemeName,
+    pub no_icons: bool,
     pub help: bool,
 }
 
@@ -40,6 +41,7 @@ impl Default for Cli {
             output_format: OutputFormat::Json,
             preview_cmd: None,
             theme: ThemeName::Gruvbox,
+            no_icons: false,
             help: false,
         }
     }
@@ -57,6 +59,7 @@ Options:
                                Format of selected node printed to stdout (default: json)
   --preview-cmd <cmd>          External preview command; receives node JSON on stdin
   --theme <name>               Palette: gruvbox | tokyonight | onedark | catppuccin (default: gruvbox)
+  --no-icons                   Disable Nerd Font icons (plain ASCII/text fallbacks)
   -h, --help                   Print this help
 
 Exit codes: 0 = selected, 130 = cancelled, 2 = invalid input/args
@@ -110,6 +113,7 @@ pub fn parse_cli(args: &[String]) -> Result<Cli, String> {
                     _ => return Err(format!("未知主题: {}（可选 gruvbox/tokyonight/onedark/catppuccin）", val)),
                 };
             }
+            "--no-icons" => cli.no_icons = true,
             _ => return Err(format!("未知参数: {}", a)),
         }
         i += 1;

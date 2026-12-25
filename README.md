@@ -163,7 +163,7 @@ gh repo list --limit 100 --json name,primaryLanguage,description \
 
 | 取值 | 输出内容 |
 | --- | --- |
-| `json` | `json` 模式：选中节点的原始 JSON 紧凑单行（额外字段保留）。`paths` 模式：自动生成的 `{"name":"...","path":"..."}` |
+| `json` | `json` / `jsonl` 模式：选中节点的原始 JSON 紧凑单行（额外字段保留）。`tsv` 模式：原始列组成的 JSON 数组。`paths` 模式：自动生成的 `{"name":"...","path":"..."}` |
 | `id` | 节点 `id`；未设置或为空时回退为 `name` |
 | `name` | 节点显示名 `name` |
 | `path` | 从根到该节点的完整路径（各层 `name` 用 `/` 拼接） |

@@ -30,6 +30,8 @@ Options:
   --header                     tsv only: first row is header names for card field labels
   --name-field <key>           jsonl only: field used as item name (default name/title/id)
   --group-field <key>          jsonl only: group items into dirs by this field's value
+  --multi                      Multi-select: Tab marks/unmarks items, Enter outputs all marked lines
+  --stream                     Stream lines from stdin into UI as they arrive (paths/tsv/jsonl only)
   -o, --output <json|id|name|path>
                                Format of selected node printed to stdout (default: json)
   --preview-cmd <cmd>          External preview command; receives node JSON on stdin
@@ -46,6 +48,8 @@ Options:
 | `--header` | 仅 `tsv`：首行作为表头，用非层级列的表头名作为详情卡片字段名（否则叫 `字段N`） |
 | `--name-field <键>` | 仅 `jsonl`：指定作为条目显示名的字段；未指定时依次尝试 `name`、`title`、`id`，都没有则用 `#行号` |
 | `--group-field <键>` | 仅 `jsonl`：按该字段的值把条目分组成顶层目录（值为空时归入 `未分组`） |
+| `--multi` | 多选模式：列表按 `Tab` 勾选并下移（`BackTab`/`Shift+Tab` 勾选并上移），按 `Enter` 把所有勾选结果按行一次写到 `stdout`；未勾选任何项时 `Enter` 仍输出当前高亮项 |
+| `--stream` | 流式增量加载（仅支持 `paths`/`tsv`/`jsonl`）：界面立即弹出，后台线程边收 `stdin` 行边追加进列表，慢命令没跑完就能先搜先选；`json` 嵌套数组模式传 `--stream` 会报错退出 `2` |
 | `-o` / `--output <json\|id\|name\|path>` | 选中退出时写到 `stdout` 的格式，默认 `json` |
 | `--preview-cmd <命令>` | 外部预览命令，通过 `/bin/sh -c <cmd>` 执行；仅对无自带预览的叶子节点生效 |
 | `--theme <名称>` | 配色主题：`gruvbox`（默认）、`tokyonight`、`onedark`、`catppuccin`（大小写不敏感） |
@@ -157,6 +161,24 @@ gh repo list --limit 100 --json name,primaryLanguage,description \
   | yaui --input-format jsonl --name-field name --group-field lang -o json | jq -r .name
 ```
 
+## 流式输入（`--stream`，边下边看）
+
+适合源端命令较慢、边跑边出结果的场景（如扫描目录、分页拉取 API）：
+
+```bash
+# 逐行搜索全盘文件，边出结果边模糊选；Tab 多选多个文件一次输出路径
+find ~/文档 -name '*.md' \
+  | yaui --input-format paths --stream --multi -o path
+
+# kubectl / docker 慢查询表格流式进卡片
+kubectl get pods -A -o custom-columns='NS:.metadata.namespace,POD:.metadata.name,STATUS:.status.phase' \
+  | yaui --input-format tsv --stream --key-cols 1,2 -o path
+```
+
+- `--stream` 在 `paths` / `tsv` / `jsonl` 下按行解析追加：节点只增不改，已选中/正在浏览的条目索引不会被后续到达的数据顶乱；加载期间状态栏左侧显示蓝色 `LOAD` 徽章、右侧显示已读取行数，结束后恢复正常显示。
+- 在流式过程中按 `q` / `Esc` / `Ctrl+C` 退出时，接收通道立即关闭，后台读线程与上游管道随之结束（上游收到 broken pipe/SIGPIPE 正常终止）。
+- `tsv --stream --header` 仍会把收到的第一行当表头；`jsonl --stream` 遇到非法 JSON 行会停止后续接收、保留已加载条目并在状态栏提示格式错误（不会静默退出界面）。
+
 ## 输出格式（`-o` / `--output`）
 
 选中后在 `stdout` 输出一行（末尾带 `\n`）：
@@ -170,7 +192,7 @@ gh repo list --limit 100 --json name,primaryLanguage,description \
 
 ## 性能设计
 
-- **按需重绘（空闲零 CPU）**：主循环只在键盘/鼠标事件、窗口缩放、外部预览新结果、Spinner 帧推进、预览防抖到期或状态提示到期时重绘；完全空闲时使用阻塞式 `event::read()` 等待终端事件（crossterm 0.28 `poll` 不支持 `None` 超时），闲置 CPU 占用趋近于 `0%`。
+- **按需重绘（空闲零 CPU）**：主循环只在键盘/鼠标事件、窗口缩放、外部预览新结果、Spinner 帧推进、预览防抖到期或状态提示到期时重绘；完全空闲（且非流式加载中）时使用阻塞式 `event::read()` 等待终端事件（crossterm 0.28 `poll` 不支持 `None` 超时），闲置 CPU 占用趋近于 `0%`。
 - **中栏过滤缓存与预计算小写索引**：`Arena` 构建节点时预计算 `lower_name`；`App` 缓存当前中栏可见索引列表，普通光标移动直接读缓存不重复过滤；子序列匹配内层循环零堆分配。
 - **过滤输入预览轻防抖**：`f` 过滤输入时列表选中态即时刷新，右侧详情预览做约 **25ms** 防抖后再重建；按 `Enter` 确认或 `Esc` 清空过滤会立即刷新预览。
 
@@ -198,6 +220,8 @@ gh repo list --limit 100 --json name,primaryLanguage,description \
 | `l` / `→` | 高亮目录时进入该目录；高亮叶子时聚焦右侧预览 |
 | `Enter` / `o` | 输出当前高亮节点（按 `-o` 格式写 `stdout`）并以退出码 `0` 退出（中栏为空则提示不退出） |
 | `Ctrl+p` | 在列表焦点与预览焦点之间切换 |
+| `S`（大写 s） | 进入**全局查找**：全屏切换为「结果列表 + 预览」双栏，模糊匹配全树所有层级的**叶子条目**（目录不作为结果项，只作路径上下文），结果按「灰色路径 › 亮色名称」展示消歧。输入文字实时过滤，方向键上下 或 `Ctrl+j`/`Ctrl+k`（亦支持 `Ctrl+n`/`Ctrl+p`）移动高亮，`Enter` 选中输出退出（配合 `--multi` 支持 `Tab` 多选），`Esc` 退出查找并恢复原目录与光标位置 |
+| `Tab` / `BackTab` | 开启 `--multi` 时：勾选/取消当前项并下移 / 上移（列表中已勾选项显示绿色 `` 标记，状态栏显示已选数量） |
 | `f` | 进入过滤输入：实时对中栏做大小写无关的子序列匹配并高亮命中字符；`Enter` 保留过滤并回到列表，`Esc` 清空过滤并回到列表，`Backspace` 删除字符 |
 | `gg` / `G`（或 `Home` / `End`） | 跳到当前中栏首项 / 末项 |
 | `.` | 切换 `secret` 字段明文 / 掩码显示 |

@@ -318,7 +318,7 @@ fn pick_name_key(obj: &serde_json::Map<String, Value>, name_field: Option<&str>)
 }
 
 impl Arena {
-    fn push_custom_node(
+    pub(crate) fn push_custom_node(
         &mut self,
         parent: Option<usize>,
         id: Option<String>,
@@ -492,6 +492,156 @@ impl Arena {
     }
 }
 
+pub struct TreeBuilder {
+    format: crate::input::InputFormat,
+    delimiter: char,
+    tsv_kc0: Vec<usize>,
+    tsv_header: bool,
+    tsv_saw_header: bool,
+    header_names: Vec<String>,
+    name_field: Option<String>,
+    group_field: Option<String>,
+    dir_map: HashMap<(Option<usize>, String), usize>,
+    group_dirs: HashMap<String, usize>,
+    line_no: usize,
+}
+
+impl TreeBuilder {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        format: crate::input::InputFormat,
+        delimiter: char,
+        key_cols_0based: Vec<usize>,
+        tsv_header: bool,
+        name_field: Option<String>,
+        group_field: Option<String>,
+    ) -> Self {
+        TreeBuilder {
+            format,
+            delimiter,
+            tsv_kc0: if key_cols_0based.is_empty() { vec![0] } else { key_cols_0based },
+            tsv_header,
+            tsv_saw_header: false,
+            header_names: Vec::new(),
+            name_field,
+            group_field,
+            dir_map: HashMap::new(),
+            group_dirs: HashMap::new(),
+            line_no: 0,
+        }
+    }
+
+    pub fn push_line(&mut self, arena: &mut Arena, raw_line: &str) -> Result<(), String> {
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        match self.format {
+            crate::input::InputFormat::Paths => {
+                if line.trim().is_empty() {
+                    return Ok(());
+                }
+                let parts: Vec<&str> = line.split(self.delimiter).filter(|p| !p.is_empty()).collect();
+                if parts.is_empty() {
+                    return Ok(());
+                }
+                let mut parent: Option<usize> = None;
+                for seg in &parts[..parts.len() - 1] {
+                    let key = (parent, seg.to_string());
+                    let dir_idx = if let Some(&d) = self.dir_map.get(&key) {
+                        d
+                    } else {
+                        let d = arena.push_custom_node(parent, None, seg.to_string(), true, None, serde_json::json!({}));
+                        let p = arena.nodes[d].path.clone();
+                        arena.nodes[d].raw = serde_json::json!({"name": seg, "path": p});
+                        self.dir_map.insert(key, d);
+                        d
+                    };
+                    parent = Some(dir_idx);
+                }
+                let leaf_name = parts[parts.len() - 1];
+                let leaf_path = match parent {
+                    Some(p) => format!("{}/{}", arena.nodes[p].path, leaf_name),
+                    None => leaf_name.to_string(),
+                };
+                arena.push_custom_node(parent, None, leaf_name.to_string(), false, None, serde_json::json!({"name": leaf_name, "path": leaf_path}));
+                Ok(())
+            }
+            crate::input::InputFormat::Tsv => {
+                if line.trim().is_empty() {
+                    return Ok(());
+                }
+                let cells: Vec<&str> = line.split('\t').collect();
+                if self.tsv_header && !self.tsv_saw_header {
+                    self.header_names = cells.iter().map(|s| s.to_string()).collect();
+                    self.tsv_saw_header = true;
+                    return Ok(());
+                }
+                let max_kc = *self.tsv_kc0.iter().max().unwrap_or(&0);
+                if cells.len() <= max_kc {
+                    return Ok(());
+                }
+                let segs: Vec<String> = self.tsv_kc0.iter().map(|&i| cells[i].to_string()).collect();
+                if segs.iter().any(|s| s.trim().is_empty()) {
+                    return Ok(());
+                }
+                let mut parent: Option<usize> = None;
+                for seg in &segs[..segs.len() - 1] {
+                    let key = (parent, seg.clone());
+                    let dir_idx = if let Some(&d) = self.dir_map.get(&key) {
+                        d
+                    } else {
+                        let d = arena.push_custom_node(parent, None, seg.clone(), true, None, serde_json::json!({}));
+                        let p = arena.nodes[d].path.clone();
+                        arena.nodes[d].raw = serde_json::json!({"name": seg, "path": p});
+                        self.dir_map.insert(key, d);
+                        d
+                    };
+                    parent = Some(dir_idx);
+                }
+                let mut fields = Vec::new();
+                for (col, cell) in cells.iter().enumerate() {
+                    if self.tsv_kc0.contains(&col) {
+                        continue;
+                    }
+                    let label = self
+                        .header_names
+                        .get(col)
+                        .filter(|s| !s.trim().is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| format!("字段{}", col + 1));
+                    fields.push(Field { label, value: cell.to_string(), secret: false });
+                }
+                let preview = if fields.is_empty() { None } else { Some(PreviewSpec::Sections(vec![Section { title: "详情".to_string(), fields }])) };
+                let raw = Value::Array(cells.iter().map(|c| Value::String(c.to_string())).collect());
+                arena.push_custom_node(parent, None, segs.last().cloned().unwrap_or_default(), false, preview, raw);
+                Ok(())
+            }
+            crate::input::InputFormat::Jsonl => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    return Ok(());
+                }
+                self.line_no += 1;
+                let val: Value = serde_json::from_str(trimmed).map_err(|e| format!("流式 JSONL 第 {} 条不是合法 JSON: {}", self.line_no, e))?;
+                let obj = val.as_object().ok_or_else(|| format!("流式 JSONL 第 {} 条必须是 JSON 对象", self.line_no))?;
+                let parent = if let Some(ref gf) = self.group_field {
+                    let gname = obj.get(gf.as_str()).map(value_as_string).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "未分组".to_string());
+                    if let Some(&d) = self.group_dirs.get(&gname) {
+                        Some(d)
+                    } else {
+                        let d = arena.push_custom_node(None, None, gname.clone(), true, None, serde_json::json!({"name": gname}));
+                        self.group_dirs.insert(gname, d);
+                        Some(d)
+                    }
+                } else {
+                    None
+                };
+                Arena::add_jsonl_node(arena, &val, parent, self.name_field.as_deref(), self.line_no)?;
+                Ok(())
+            }
+            crate::input::InputFormat::Json => Err("--stream 不支持嵌套 json 数组，请使用 paths / tsv / jsonl".to_string()),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -648,5 +798,39 @@ mod tests {
         assert!(Arena::from_jsonl("{\"a\":1}\nbad-json", None, None).is_err());
         // non-object line errors
         assert!(Arena::from_jsonl("[1,2]", None, None).is_err());
+    }
+
+    #[test]
+    fn tree_builder_incremental_matches_batch() {
+        let lines = ["a/b/1", "a/b/2", "c/3"];
+        let mut arena = Arena::default();
+        let mut tb = TreeBuilder::new(crate::input::InputFormat::Paths, '/', vec![], false, None, None);
+        for l in lines {
+            tb.push_line(&mut arena, l).unwrap();
+        }
+        let batch = Arena::from_paths("a/b/1\na/b/2\nc/3", '/');
+        assert_eq!(arena.roots.len(), batch.roots.len());
+        assert_eq!(arena.nodes.len(), batch.nodes.len());
+
+        let jl1 = "{\"ns\":\"p\",\"app\":\"x\"}\n";
+        let jl2 = "{\"ns\":\"q\",\"app\":\"y\"}\n";
+        let mut a2 = Arena::default();
+        let mut tb2 = TreeBuilder::new(crate::input::InputFormat::Jsonl, '/', vec![], false, Some("app".into()), Some("ns".into()));
+        tb2.push_line(&mut a2, jl1).unwrap();
+        tb2.push_line(&mut a2, jl2).unwrap();
+        assert_eq!(a2.roots.len(), 2);
+        assert!(tb2.push_line(&mut a2, "bad").is_err());
+    }
+
+    #[test]
+    fn tree_builder_strips_lf_and_crlf() {
+        let mut a = Arena::default();
+        let mut tb = TreeBuilder::new(crate::input::InputFormat::Paths, '/', vec![], false, None, None);
+        tb.push_line(&mut a, "grp/item-a\n").unwrap();
+        tb.push_line(&mut a, "grp/item-b\r\n").unwrap();
+        let grp = a.roots[0];
+        assert_eq!(a.nodes[a.nodes[grp].children[0]].name, "item-a");
+        assert_eq!(a.nodes[a.nodes[grp].children[1]].name, "item-b");
+        assert_eq!(format!("{}", a.nodes[a.nodes[grp].children[1]].name), "item-b");
     }
 }

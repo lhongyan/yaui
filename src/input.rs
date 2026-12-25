@@ -36,6 +36,8 @@ pub struct Cli {
     pub header: bool,
     pub name_field: Option<String>,
     pub group_field: Option<String>,
+    pub multi: bool,
+    pub stream: bool,
     pub help: bool,
 }
 
@@ -52,6 +54,8 @@ impl Default for Cli {
             header: false,
             name_field: None,
             group_field: None,
+            multi: false,
+            stream: false,
             help: false,
         }
     }
@@ -70,6 +74,8 @@ Options:
   --header                     tsv only: first row is header names for card field labels
   --name-field <key>           jsonl only: field used as item name (default name/title/id)
   --group-field <key>          jsonl only: group items into dirs by this field's value
+  --multi                      Multi-select: Tab marks/unmarks items, Enter outputs all marked lines
+  --stream                     Stream lines from stdin into UI as they arrive (paths/tsv/jsonl only)
   -o, --output <json|id|name|path>
                                Format of selected node printed to stdout (default: json)
   --preview-cmd <cmd>          External preview command; receives node JSON on stdin
@@ -165,6 +171,8 @@ pub fn parse_cli(args: &[String]) -> Result<Cli, String> {
                 };
             }
             "--no-icons" => cli.no_icons = true,
+            "--multi" => cli.multi = true,
+            "--stream" => cli.stream = true,
             _ => return Err(format!("未知参数: {}", a)),
         }
         i += 1;
@@ -174,6 +182,9 @@ pub fn parse_cli(args: &[String]) -> Result<Cli, String> {
     }
     if (cli.name_field.is_some() || cli.group_field.is_some()) && cli.input_format != InputFormat::Jsonl {
         return Err("--name-field / --group-field 仅用于 --input-format jsonl".to_string());
+    }
+    if cli.stream && cli.input_format == InputFormat::Json {
+        return Err("--stream 仅支持 paths / tsv / jsonl 行式输入".to_string());
     }
     Ok(cli)
 }
@@ -331,5 +342,14 @@ mod tests {
         assert_eq!(format_output(&a, a.roots[0], OutputFormat::Name), "svc");
         let raw_obj: serde_json::Value = serde_json::from_str(&format_output(&a, a.roots[0], OutputFormat::Json)).unwrap();
         assert_eq!(raw_obj["password"], serde_json::json!("p"));
+    }
+
+    #[test]
+    fn multi_and_stream_cli_flags() {
+        let c = parse_cli(&args(&["--input-format", "paths", "--multi", "--stream"])).unwrap();
+        assert!(c.multi && c.stream);
+        assert!(parse_cli(&args(&["--stream"])).is_err()); // json default not allowed
+        assert!(parse_cli(&args(&["--input-format", "tsv", "--stream", "--multi"])).is_ok());
+        assert!(parse_cli(&args(&["--input-format", "jsonl", "--stream"])).is_ok());
     }
 }

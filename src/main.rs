@@ -33,19 +33,30 @@ fn run() -> u8 {
         return 2;
     }
 
-    let bytes = match read_stdin_to_end() {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("读取 stdin 失败: {}", e);
+    let (arena, stream_pipe_fd) = if cli.stream {
+        // Streaming: hand a dup of stdin pipe to background thread; UI starts immediately on empty arena.
+        let fd = unsafe { libc::dup(0) };
+        if fd < 0 {
+            eprintln!("复制 stdin 文件描述符失败");
             return 2;
         }
-    };
-    let arena = match parse_input_with(&cli, &bytes) {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!("输入数据错误: {}", e);
-            return 2;
-        }
+        (yaui::model::Arena::default(), Some(fd))
+    } else {
+        let bytes = match read_stdin_to_end() {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("读取 stdin 失败: {}", e);
+                return 2;
+            }
+        };
+        let arena = match parse_input_with(&cli, &bytes) {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("输入数据错误: {}", e);
+                return 2;
+            }
+        };
+        (arena, None)
     };
 
     if let Err(e) = redirect_stdin_to_tty() {
@@ -71,6 +82,42 @@ fn run() -> u8 {
         let mut app = App::new(arena, cli.preview_cmd, cli.output_format, Box::new(copy_text));
         app.theme = cli.theme;
         app.no_icons = cli.no_icons;
+        app.multi = cli.multi;
+        if let Some(fd) = stream_pipe_fd {
+            use std::io::BufRead;
+            use std::os::unix::io::FromRawFd;
+            let (tx, rx) = std::sync::mpsc::channel::<String>();
+            std::thread::spawn(move || {
+                let file = unsafe { std::fs::File::from_raw_fd(fd) };
+                let mut reader = std::io::BufReader::new(file);
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            if tx.send(line).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            let kc0: Vec<usize> = cli
+                .key_cols
+                .as_ref()
+                .map(|cols| cols.iter().filter(|&&c| c > 0).map(|&c| c - 1).collect())
+                .unwrap_or_default();
+            app.enable_stream(
+                cli.input_format,
+                cli.delimiter,
+                kc0,
+                cli.header,
+                cli.name_field.clone(),
+                cli.group_field.clone(),
+                rx,
+            );
+        }
         let mut need_draw = true;
         loop {
             if app.should_quit {

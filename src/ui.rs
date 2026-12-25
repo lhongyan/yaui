@@ -337,15 +337,17 @@ fn h_icon(ic: &str, no_icons: bool) -> String {
 fn draw_list_body(
     f: &mut Frame,
     area: Rect,
-    arena: &crate::model::Arena,
+    app: &App,
     indices: &[usize],
     hl: Option<usize>,
     is_focused_list: bool,
     query: &str,
-    no_icons: bool,
+    show_parent_path: bool,
     pal: &Palette,
     scroll: &mut usize,
 ) {
+    let arena = &app.arena;
+    let no_icons = app.no_icons;
     let full_w = area.width as usize;
     let inner_h = area.height as usize;
     if full_w == 0 || inner_h == 0 {
@@ -387,56 +389,60 @@ fn draw_list_body(
         let node_idx = indices[idx];
         let node = &arena.nodes[node_idx];
         let is_selected = Some(idx) == hl;
-        let (ic, mut icon_fg) = item_icon(&node.name, node.is_dir, &node.raw, no_icons, pal);
+        let (ic, icon_fg) = item_icon(&node.name, node.is_dir, &node.raw, no_icons, pal);
         let badge = if node.is_dir { format!(" {} 项 ", node.children.len()) } else { String::new() };
         let badge_w = UnicodeWidthStr::width(badge.as_str());
-        let label_budget = inner_w.saturating_sub(7 + badge_w);
-
-        if is_selected {
-            let bg = pal.select_bg;
-            if !is_focused_list {
-                icon_fg = if node.is_dir { pal.yellow } else { pal.blue };
-            }
-            let label_fg = if is_focused_list { pal.yellow } else { pal.fg };
-            let hit_style = if is_focused_list {
-                Style::default().fg(pal.yellow).bg(bg).add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
-            } else {
-                Style::default().fg(pal.orange).bg(bg).add_modifier(Modifier::BOLD)
-            };
-            let mut spans = vec![
-                Span::styled(" ", Style::default().bg(pal.bg)),
-                Span::styled(ICON_CAP_L, Style::default().fg(bg).bg(pal.bg)),
-                Span::styled(" ", Style::default().bg(bg)),
-                Span::styled(ic, Style::default().fg(icon_fg).bg(bg)),
-                Span::styled(" ", Style::default().bg(bg)),
-            ];
-            spans.extend(label_with_hits(&node.name, query, label_budget, Style::default().fg(label_fg).bg(bg).add_modifier(if is_focused_list { Modifier::BOLD } else { Modifier::empty() }), hit_style));
-            if badge_w > 0 {
-                spans.push(Span::styled(badge, Style::default().fg(pal.gray).bg(bg)));
-            }
-            spans.push(Span::styled(ICON_CAP_R, Style::default().fg(bg).bg(pal.bg)));
-            spans.push(Span::styled(" ", Style::default().bg(pal.bg)));
-            lines.push(Line::from(spans));
+        let label_budget = inner_w.saturating_sub(9 + badge_w);
+        let mark_ch = if app.is_marked(node_idx) {
+            if no_icons { "✓" } else { ICON_CHECK }
         } else {
-            let bg = pal.bg;
-            let label_fg = if is_focused_list { pal.fg } else { pal.label_fg };
-            if !is_focused_list {
-                icon_fg = pal.gray;
-            }
-            let label_style = Style::default().fg(label_fg).bg(bg);
-            let hit_style = Style::default().fg(pal.orange).bg(bg).add_modifier(Modifier::BOLD);
-            let mut spans = vec![
-                Span::styled("   ", Style::default().bg(bg)),
-                Span::styled(ic, Style::default().fg(icon_fg).bg(bg)),
-                Span::styled(" ", Style::default().bg(bg)),
-            ];
-            spans.extend(label_with_hits(&node.name, query, label_budget, label_style, hit_style));
-            if badge_w > 0 {
-                spans.push(Span::styled(badge, Style::default().fg(pal.gray).bg(bg)));
-            }
-            spans.push(Span::styled("  ", Style::default().bg(bg)));
-            lines.push(Line::from(spans));
+            " "
+        };
+
+        let label_fg_sel = if is_focused_list { pal.yellow } else { pal.fg };
+        let label_fg_norm = if is_focused_list { pal.fg } else { pal.label_fg };
+        let row_bg = if is_selected { pal.select_bg } else { pal.bg };
+        let row_label_fg = if is_selected { label_fg_sel } else { label_fg_norm };
+        let label_style = Style::default().fg(row_label_fg).bg(row_bg)
+            .add_modifier(if is_selected { Modifier::BOLD } else { Modifier::empty() });
+        let hit_style = if is_selected && is_focused_list {
+            Style::default().fg(pal.yellow).bg(row_bg).add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        } else {
+            Style::default().fg(pal.orange).bg(row_bg).add_modifier(Modifier::BOLD)
+        };
+        let icon_fg_eff = if !is_focused_list && !is_selected { pal.gray } else { icon_fg };
+        let cap1 = if is_selected { ICON_CAP_L } else { " " };
+        let cap2 = if is_selected { ICON_CAP_R } else { " " };
+
+        let path_prefix: String = if show_parent_path {
+            let ptag = node.parent.map(|p| arena.nodes[p].path.as_str()).unwrap_or("/");
+            format!("{} › ", ptag)
+        } else {
+            String::new()
+        };
+        let path_prefix_w = UnicodeWidthStr::width(path_prefix.as_str()).min(label_budget * 3 / 4);
+        let path_w = if show_parent_path { path_prefix_w } else { 0 };
+        let name_w = label_budget.saturating_sub(path_w);
+
+        let mut spans = vec![
+            Span::styled(" ", Style::default().bg(pal.bg)),
+            Span::styled(cap1, Style::default().fg(if is_selected { row_bg } else { pal.bg }).bg(pal.bg)),
+            Span::styled(" ", Style::default().bg(row_bg)),
+            Span::styled(ic, Style::default().fg(icon_fg_eff).bg(row_bg)),
+            Span::styled(" ", Style::default().bg(row_bg)),
+            Span::styled(mark_ch, Style::default().fg(if mark_ch == " " { row_bg } else { pal.green }).bg(row_bg)),
+            Span::styled(" ", Style::default().bg(row_bg)),
+        ];
+        if path_w > 0 {
+            spans.push(Span::styled(fit_ellipsis(&path_prefix, path_w), Style::default().fg(pal.gray).bg(row_bg)));
         }
+        spans.extend(label_with_hits(&node.name, query, name_w, label_style, hit_style));
+        if badge_w > 0 {
+            spans.push(Span::styled(badge, Style::default().fg(pal.gray).bg(row_bg)));
+        }
+        spans.push(Span::styled(cap2, Style::default().fg(if is_selected { row_bg } else { pal.bg }).bg(pal.bg)));
+        spans.push(Span::styled(" ", Style::default().bg(pal.bg)));
+        lines.push(Line::from(spans));
     }
     f.render_widget(
         Paragraph::new(lines).style(Style::default().bg(pal.bg)),
@@ -730,6 +736,8 @@ fn draw_status_bar(f: &mut Frame, area: Rect, app: &App, pal: &Palette) {
     }
     let (mode_text, badge_bg) = if app.help_open {
         (" HELP ", pal.blue)
+    } else if app.find_all {
+        (" FIND ", pal.purple)
     } else if app.filter_input.is_some() {
         (" FILTER ", pal.green)
     } else if app.vim.mode == VimMode::Search {
@@ -740,6 +748,8 @@ fn draw_status_bar(f: &mut Frame, area: Rect, app: &App, pal: &Palette) {
         (" OP-Y ", pal.orange)
     } else if app.focus == Focus::Preview {
         (" PREVIEW ", pal.blue)
+    } else if !app.stream_done {
+        (" LOAD ", pal.blue)
     } else {
         (" NORMAL ", pal.yellow)
     };
@@ -761,6 +771,10 @@ fn draw_status_bar(f: &mut Frame, area: Rect, app: &App, pal: &Palette) {
             pal.yellow
         };
         (m.clone(), color)
+    } else if !app.stream_done {
+        (format!("已读 {} 行…", app.stream_count), pal.blue)
+    } else if app.multi && app.marked_count() > 0 {
+        (format!("选中 {} 项 / 共 {} 项", app.marked_count(), app.middle_count()), pal.yellow)
     } else {
         (format!("{} 项", app.middle_count()), pal.gray)
     };
@@ -799,6 +813,26 @@ fn draw_hint_bar(f: &mut Frame, area: Rect, app: &App, pal: &Palette) {
         return;
     }
     let mut spans: Vec<Span<'static>> = vec![Span::styled(" ", Style::default().bg(pal.bg))];
+
+    if app.find_all {
+        let prompt = format!("  全局查找: {}  ", app.find_query);
+        let pw = UnicodeWidthStr::width(prompt.as_str());
+        let hint_items: Vec<(&str, &str, Color)> = if app.multi {
+            vec![("上下键", "移动", pal.blue), ("Tab", "勾选", pal.yellow), ("Enter", "选中", pal.green), ("Esc", "返回", pal.orange)]
+        } else {
+            vec![("上下键", "移动", pal.blue), ("Enter", "选中", pal.green), ("Esc", "返回", pal.orange)]
+        };
+        let mut body: Vec<Span<'static>> = Vec::new();
+        for (k, d, c) in hint_items {
+            if !push_keycap(&mut body, k, d, c, pal, w.saturating_sub(pw + 1)) { break; }
+        }
+        let mut all = vec![Span::styled(prompt, Style::default().fg(pal.purple).bg(pal.bg).add_modifier(Modifier::BOLD))];
+        all.extend(body);
+        let used = spans_width(&all);
+        if used < w { all.push(Span::styled(" ".repeat(w - used), Style::default().bg(pal.bg))); }
+        f.render_widget(Paragraph::new(Line::from(all)).style(Style::default().bg(pal.bg)), area);
+        return;
+    }
 
     if let Some(inp) = &app.filter_input {
         let prompt = format!("  {}过滤: {}  ", if app.no_icons { "".to_string() } else { format!("{} ", ICON_SEARCH) }, inp);
@@ -1026,6 +1060,8 @@ fn draw_help_overlay(f: &mut Frame, area: Rect, pal: &Palette) {
         ("Enter / o", "选中当前项并输出到 stdout（双击列表项同效）", false),
         ("f  /  gg / G", "过滤当前栏（高亮命中字符）/ 首尾跳转", false),
         ("Ctrl+p  F", "切换预览焦点 / 全屏预览", false),
+        ("S", "全树全局搜索（↑/↓ 或 Ctrl+j/k 移动，Enter 选中，Esc 返回）", false),
+        ("Tab", "开启 --multi 时勾选/取消并下移，Enter 一次输出多个", false),
         ("预览 · vim 模式", "", true),
         ("j/k h/l 0 $", "移动光标（支持 3j、12G 计数，0 行首 $ 行尾）", false),
         ("/  n / N", "页内搜索 / 下一个 / 上一个匹配（环绕）", false),
@@ -1105,6 +1141,37 @@ pub fn render(f: &mut Frame, app: &mut App) {
                 &pal,
             );
             draw_preview_body(f, Rect { y: inner.y + 1, height: inner.height - 1, ..inner }, app, &pal);
+        } else if app.find_all {
+            let w = inner.width as usize;
+            let m_w = w * 50 / 100;
+            let sep_x = inner.x + m_w as u16;
+            let p_x = sep_x + 1;
+            let p_w = (inner.x + inner.width).saturating_sub(p_x);
+            draw_vertical_separator(f, sep_x, inner, &pal);
+            app.mid_col_start = inner.x;
+            app.right_col_start = p_x;
+            draw_col_header(
+                f,
+                Rect { x: inner.x, y: inner.y, width: m_w as u16, height: 1 },
+                vec![
+                    Span::styled(h_icon(ICON_SEARCH, app.no_icons), Style::default().fg(pal.purple).bg(pal.bar_bg)),
+                    Span::styled("全局查找（叶子条目）", Style::default().fg(pal.purple).bg(pal.bar_bg).add_modifier(Modifier::BOLD)),
+                ],
+                m_w,
+                &pal,
+            );
+            draw_col_header(
+                f,
+                Rect { x: p_x, y: inner.y, width: p_w, height: 1 },
+                vec![Span::styled(" 预览", Style::default().fg(pal.aqua).bg(pal.bar_bg))],
+                p_w as usize,
+                &pal,
+            );
+            let mid_list = app.current_list_indices();
+            let mut mscroll = app.mid_scroll;
+            draw_list_body(f, Rect { x: inner.x, y: inner.y + 1, width: m_w as u16, height: inner.height - 1 }, app, &mid_list, Some(app.sel), true, &app.find_query, true, &pal, &mut mscroll);
+            app.mid_scroll = mscroll;
+            draw_preview_body(f, Rect { x: p_x, y: inner.y + 1, width: p_w, height: inner.height - 1 }, app, &pal);
         } else {
             let w = inner.width as usize;
             let two_col = w < 80;
@@ -1157,7 +1224,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
                 );
                 let (left_idx, left_hl) = app.visible_left();
                 let mut left_scroll = 0usize;
-                draw_list_body(f, lb, &app.arena, &left_idx, left_hl, false, "", app.no_icons, &pal, &mut left_scroll);
+                draw_list_body(f, lb, app, &left_idx, left_hl, false, "", false, &pal, &mut left_scroll);
             }
 
             let mid_title = app.current_dir.map(|d| app.arena.nodes[d].name.clone()).unwrap_or_else(|| "Root".to_string());
@@ -1193,7 +1260,9 @@ pub fn render(f: &mut Frame, app: &mut App) {
             let mid_body = Rect { x: c1_x, y: inner.y + 1, width: c1w, height: inner.height - 1 };
             let mid_idx = app.visible_middle();
             let eff_query = app.filter_input.as_deref().unwrap_or(&app.filter_query);
-            draw_list_body(f, mid_body, &app.arena, &mid_idx, Some(app.sel), app.focus == Focus::List, eff_query, app.no_icons, &pal, &mut app.mid_scroll);
+            let mut mscroll = app.mid_scroll;
+            draw_list_body(f, mid_body, app, &mid_idx, Some(app.sel), app.focus == Focus::List, eff_query, false, &pal, &mut mscroll);
+            app.mid_scroll = mscroll;
 
             let right_body = Rect { x: c2_x, y: inner.y + 1, width: c2w, height: inner.height - 1 };
             draw_preview_body(f, right_body, app, &pal);

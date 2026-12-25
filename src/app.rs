@@ -34,6 +34,12 @@ pub struct App {
     pub term_size: (u16, u16),
     pub preview_viewport: (usize, usize),
     pub theme: ThemeName,
+    pub multi: bool,
+    pub selected_nodes: Vec<usize>,
+    pub find_all: bool,
+    pub find_query: String,
+    pub stream_done: bool,
+    pub stream_count: usize,
     pub no_icons: bool,
     pub preview_loading: bool,
     pub spinner_frame: usize,
@@ -57,6 +63,14 @@ pub struct App {
     middle_cache_valid: Cell<bool>,
     pending_preview_due: Option<Instant>,
     spinner_tick_accum: u8,
+    find_cache: RefCell<Vec<usize>>,
+    find_cache_valid: Cell<bool>,
+    all_indices: Vec<usize>,
+    all_leaf_indices: Vec<usize>,
+    return_ctx: Option<(Option<usize>, usize)>,
+    stream_rx: Option<std::sync::mpsc::Receiver<String>>,
+    stream_builder: Option<crate::model::TreeBuilder>,
+    stream_error: Option<String>,
 }
 
 impl App {
@@ -67,6 +81,8 @@ impl App {
         clipboard_fn: Box<dyn Fn(&str) -> Result<(), String> + Send>,
     ) -> Self {
         let runner = preview_cmd.map(PreviewRunner::new);
+        let all_indices: Vec<usize> = (0..arena.nodes.len()).collect();
+        let all_leaf_indices: Vec<usize> = (0..arena.nodes.len()).filter(|&i| !arena.nodes[i].is_dir).collect();
         let mut app = App {
             arena,
             current_dir: None,
@@ -85,6 +101,12 @@ impl App {
             term_size: (100, 30),
             preview_viewport: (38, 20),
             theme: ThemeName::Gruvbox,
+            multi: false,
+            selected_nodes: Vec::new(),
+            find_all: false,
+            find_query: String::new(),
+            stream_done: true,
+            stream_count: 0,
             no_icons: false,
             preview_loading: false,
             spinner_frame: 0,
@@ -107,6 +129,14 @@ impl App {
             middle_cache_valid: Cell::new(false),
             pending_preview_due: None,
             spinner_tick_accum: 0,
+            find_cache: RefCell::new(Vec::new()),
+            find_cache_valid: Cell::new(false),
+            all_indices,
+            all_leaf_indices,
+            return_ctx: None,
+            stream_rx: None,
+            stream_builder: None,
+            stream_error: None,
         };
         app.refresh_preview();
         app
@@ -141,7 +171,19 @@ impl App {
     }
 
     pub fn middle_count(&self) -> usize {
-        self.with_middle(|s| s.len())
+        if self.find_all {
+            self.with_find(|s| s.len())
+        } else {
+            self.with_middle(|s| s.len())
+        }
+    }
+
+    pub fn current_list_indices(&self) -> Vec<usize> {
+        if self.find_all {
+            self.with_find(|s| s.to_vec())
+        } else {
+            self.visible_middle()
+        }
     }
 
     pub fn visible_middle(&self) -> Vec<usize> {
@@ -157,7 +199,165 @@ impl App {
     }
 
     pub fn current_selected(&self) -> Option<usize> {
-        self.with_middle(|s| s.get(self.sel).copied())
+        if self.find_all {
+            self.with_find(|s| s.get(self.sel).copied())
+        } else {
+            self.with_middle(|s| s.get(self.sel).copied())
+        }
+    }
+
+    fn with_find<R>(&self, f: impl FnOnce(&[usize]) -> R) -> R {
+        if !self.find_cache_valid.get() {
+            let filtered = self.arena.filter_indices(&self.all_leaf_indices, &self.find_query);
+            *self.find_cache.borrow_mut() = filtered;
+            self.find_cache_valid.set(true);
+        }
+        let b = self.find_cache.borrow();
+        f(&b)
+    }
+
+    pub fn is_marked(&self, idx: usize) -> bool {
+        self.selected_nodes.contains(&idx)
+    }
+
+    pub fn marked_count(&self) -> usize {
+        self.selected_nodes.len()
+    }
+
+    fn toggle_mark_current(&mut self) {
+        if let Some(idx) = self.current_selected() {
+            if let Some(pos) = self.selected_nodes.iter().position(|&i| i == idx) {
+                self.selected_nodes.remove(pos);
+            } else {
+                self.selected_nodes.push(idx);
+            }
+        }
+    }
+
+    fn finish_selection(&mut self) {
+        if self.multi && !self.selected_nodes.is_empty() {
+            let lines: Vec<String> = self
+                .selected_nodes
+                .iter()
+                .filter(|&&i| i < self.arena.nodes.len())
+                .map(|&i| format_output(&self.arena, i, self.output_format))
+                .collect();
+            if !lines.is_empty() {
+                self.result = Some(lines.join("\n"));
+                self.should_quit = true;
+            }
+            return;
+        }
+        if let Some(idx) = self.current_selected() {
+            self.result = Some(format_output(&self.arena, idx, self.output_format));
+            self.should_quit = true;
+        } else {
+            self.set_status("空目录无可选中项");
+        }
+    }
+
+    fn enter_find_all(&mut self) {
+        self.return_ctx = Some((self.current_dir, self.sel));
+        self.find_all = true;
+        self.find_query.clear();
+        self.find_cache_valid.set(false);
+        self.sel = 0;
+        self.filter_input = None;
+        self.pending_preview_due = None;
+        self.refresh_preview();
+    }
+
+    fn exit_find_all(&mut self) {
+        self.find_all = false;
+        self.find_query.clear();
+        self.find_cache_valid.set(false);
+        if let Some((d, s)) = self.return_ctx.take() {
+            self.current_dir = d;
+            self.sel = s;
+        }
+        self.clamp_sel();
+        self.refresh_preview();
+    }
+
+    fn handle_find_key(&mut self, key: KeyEvent) {
+        let count = self.middle_count();
+        match key.code {
+            KeyCode::Esc => self.exit_find_all(),
+            KeyCode::Enter => self.finish_selection(),
+            KeyCode::Up => {
+                self.sel = self.sel.saturating_sub(1);
+                self.pending_preview_due = None;
+                self.refresh_preview();
+            }
+            KeyCode::Down => {
+                if count > 0 && self.sel + 1 < count {
+                    self.sel += 1;
+                }
+                self.pending_preview_due = None;
+                self.refresh_preview();
+            }
+            KeyCode::Tab if self.multi => {
+                self.toggle_mark_current();
+                if count > 0 && self.sel + 1 < count {
+                    self.sel += 1;
+                }
+                self.refresh_preview();
+            }
+            KeyCode::BackTab if self.multi => {
+                self.toggle_mark_current();
+                self.sel = self.sel.saturating_sub(1);
+                self.refresh_preview();
+            }
+            KeyCode::Tab | KeyCode::BackTab => {}
+            KeyCode::Backspace => {
+                self.find_query.pop();
+                self.find_cache_valid.set(false);
+                self.sel = 0;
+                self.pending_preview_due = Some(Instant::now() + Duration::from_millis(25));
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) && !key.modifiers.contains(KeyModifiers::ALT) => {
+                self.find_query.push(c);
+                self.find_cache_valid.set(false);
+                self.sel = 0;
+                self.pending_preview_due = Some(Instant::now() + Duration::from_millis(25));
+            }
+            KeyCode::Char(c) if key.modifiers.contains(KeyModifiers::CONTROL) => match c.to_ascii_lowercase() {
+                'j' | 'n' => {
+                    if count > 0 && self.sel + 1 < count {
+                        self.sel += 1;
+                    }
+                    self.pending_preview_due = None;
+                    self.refresh_preview();
+                }
+                'k' | 'p' => {
+                    self.sel = self.sel.saturating_sub(1);
+                    self.pending_preview_due = None;
+                    self.refresh_preview();
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn enable_stream(
+        &mut self,
+        format: crate::input::InputFormat,
+        delimiter: char,
+        key_cols_0: Vec<usize>,
+        header: bool,
+        name_field: Option<String>,
+        group_field: Option<String>,
+        rx: std::sync::mpsc::Receiver<String>,
+    ) {
+        self.stream_builder = Some(crate::model::TreeBuilder::new(format, delimiter, key_cols_0, header, name_field, group_field));
+        self.stream_rx = Some(rx);
+        self.stream_done = false;
+        self.stream_count = 0;
+        self.stream_error = None;
+        self.middle_cache_valid.set(false);
+        self.find_cache_valid.set(false);
     }
 
     pub fn breadcrumb(&self) -> String {
@@ -242,6 +442,61 @@ impl App {
 
     pub fn tick(&mut self) -> bool {
         let mut changed = false;
+        if self.stream_rx.is_some() {
+            let mut batch = Vec::new();
+            let mut disconnected = false;
+            if let Some(rx) = self.stream_rx.as_ref() {
+                loop {
+                    match rx.try_recv() {
+                        Ok(l) => {
+                            batch.push(l);
+                            if batch.len() >= 1000 {
+                                break;
+                            }
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !batch.is_empty() {
+                if let Some(builder) = self.stream_builder.as_mut() {
+                    for line in &batch {
+                        if self.stream_error.is_some() {
+                            break;
+                        }
+                        match builder.push_line(&mut self.arena, line) {
+                            Ok(()) => self.stream_count += 1,
+                            Err(e) => {
+                                self.stream_error = Some(e);
+                                self.set_status("流式数据格式出错，已停止后续接收");
+                                break;
+                            }
+                        }
+                    }
+                }
+                self.all_indices = (0..self.arena.nodes.len()).collect();
+                self.all_leaf_indices = (0..self.arena.nodes.len()).filter(|&i| !self.arena.nodes[i].is_dir).collect();
+                self.middle_cache_valid.set(false);
+                self.find_cache_valid.set(false);
+                self.clamp_sel();
+                if self.preview_for_node != self.current_selected() {
+                    self.refresh_preview();
+                }
+                changed = true;
+            }
+            if disconnected || self.stream_error.is_some() {
+                self.stream_rx = None;
+                self.stream_done = true;
+                if self.preview_for_node != self.current_selected() {
+                    self.refresh_preview();
+                }
+                changed = true;
+            }
+        }
         if self.preview_loading {
             self.spinner_tick_accum = self.spinner_tick_accum.saturating_add(1);
             if self.spinner_tick_accum >= 4 {
@@ -299,6 +554,9 @@ impl App {
                 _ => d,
             });
         };
+        if self.stream_rx.is_some() {
+            consider(Duration::from_millis(30));
+        }
         if self.preview_loading {
             consider(Duration::from_millis(20));
         }
@@ -368,6 +626,10 @@ impl App {
                 KeyCode::Char('q') | KeyCode::Char('~') => self.help_open = false,
                 _ => {}
             }
+            return;
+        }
+        if self.find_all {
+            self.handle_find_key(key);
             return;
         }
         let in_preview_search = self.focus == Focus::Preview && self.vim.mode == VimMode::Search;
@@ -495,12 +757,24 @@ impl App {
                 self.g_pending = false;
             }
             KeyCode::Enter | KeyCode::Char('o') => {
-                if let Some(idx) = self.current_selected() {
-                    self.result = Some(format_output(&self.arena, idx, self.output_format));
-                    self.should_quit = true;
-                } else {
-                    self.set_status("空目录无可选中项");
+                self.finish_selection();
+                self.g_pending = false;
+            }
+            KeyCode::Char('S') => {
+                self.enter_find_all();
+                self.g_pending = false;
+            }
+            KeyCode::Tab if self.multi => {
+                self.toggle_mark_current();
+                let len = self.middle_count();
+                if len > 0 && self.sel + 1 < len {
+                    self.sel += 1;
                 }
+                self.g_pending = false;
+            }
+            KeyCode::BackTab if self.multi => {
+                self.toggle_mark_current();
+                self.sel = self.sel.saturating_sub(1);
                 self.g_pending = false;
             }
             KeyCode::Char('q') | KeyCode::Esc => {
@@ -794,5 +1068,75 @@ mod tests {
         assert!(app.tick(), "due preview refresh should mark dirty");
         assert!(app.next_poll_timeout().is_none(), "idle after timers fire should block indefinitely (0 CPU)");
         let _ = prev_before;
+    }
+
+    #[test]
+    fn multi_tab_marks_and_enter_outputs_lines() {
+        let (mut app, _) = make_app(sample(), OutputFormat::Name);
+        app.multi = true;
+        app.handle_key(key('l')); // enter dir1: children alpha, beta
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)); // mark alpha, move to beta
+        assert!(app.is_marked(app.visible_middle()[0]));
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)); // mark beta (stays at last)
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.should_quit);
+        assert_eq!(app.result_string().as_deref(), Some("alpha\nbeta"));
+        assert_eq!(app.exit_code(), 0);
+    }
+
+    #[test]
+    fn global_find_searches_nested_and_esc_restores() {
+        let v = json!([
+            { "name": "dirA", "children": [{ "name": "nested-target-77" }] },
+            { "name": "dirB", "children": [{ "name": "other" }] }
+        ]);
+        let (mut app, _) = make_app(v.clone(), OutputFormat::Name);
+        app.handle_key(key('S'));
+        assert!(app.find_all);
+        for c in "target".chars() {
+            app.handle_key(key(c));
+        }
+        assert_eq!(app.middle_count(), 1);
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.should_quit);
+        assert_eq!(app.result_string().as_deref(), Some("nested-target-77"));
+
+        let (mut app2, _) = make_app(v, OutputFormat::Name);
+        app2.handle_key(key('l')); // enter dirA
+        let orig_dir = app2.current_dir;
+        app2.handle_key(key('S'));
+        app2.handle_key(key('z'));
+        app2.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(!app2.find_all && !app2.should_quit);
+        assert_eq!(app2.current_dir, orig_dir);
+    }
+
+    #[test]
+    fn streaming_ingest_appends_incrementally() {
+        use std::sync::mpsc;
+        let (tx, rx) = mpsc::channel();
+        let arena = Arena::default();
+        let mut app = App::new(arena, None, OutputFormat::Name, Box::new(|_| Ok(())));
+        app.enable_stream(crate::input::InputFormat::Paths, '/', vec![], false, None, None, rx);
+        assert!(!app.stream_done);
+        assert_eq!(app.next_poll_timeout(), Some(Duration::from_millis(30)));
+
+        tx.send("a/b1".to_string()).unwrap();
+        tx.send("a/b2".to_string()).unwrap();
+        assert!(app.tick());
+        assert_eq!(app.middle_count(), 1);
+        let b1 = app.current_selected().unwrap();
+
+        // Cursor on b1 while more items stream in -> index preserved
+        tx.send("c/b3".to_string()).unwrap();
+        tx.send("c/b4".to_string()).unwrap();
+        assert!(app.tick());
+        assert_eq!(app.middle_count(), 2);
+        assert_eq!(app.current_selected(), Some(b1));
+
+        drop(tx);
+        assert!(app.tick());
+        assert!(app.stream_done);
+        assert_eq!(app.next_poll_timeout(), None);
     }
 }

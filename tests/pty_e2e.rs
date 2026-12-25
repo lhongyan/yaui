@@ -35,6 +35,10 @@ struct Spawned {
 }
 
 fn spawn_pty(input: &[u8], args: &[&str]) -> Spawned {
+    spawn_pty_opt(input, args, true).0
+}
+
+fn spawn_pty_opt(input: &[u8], args: &[&str], close_stdin: bool) -> (Spawned, Option<std::process::ChildStdin>) {
     let unique = format!(
         "yaui-pty-{}-{}-{}",
         std::process::id(),
@@ -121,19 +125,22 @@ fn spawn_pty(input: &[u8], args: &[&str]) -> Spawned {
     unsafe {
         libc::close(slave);
     }
-    child
-        .stdin
-        .take()
-        .unwrap()
+    let mut stdin_handle = child.stdin.take().unwrap();
+    stdin_handle
         .write_all(input)
-        .expect("write stdin json failed");
-    // stdin dropped here -> EOF for child
+        .expect("write stdin failed");
+    let kept_stdin = if close_stdin {
+        drop(stdin_handle);
+        None
+    } else {
+        Some(stdin_handle)
+    };
 
-    Spawned {
+    (Spawned {
         child: ChildGuard(child),
         master: MasterGuard(master),
         dir,
-    }
+    }, kept_stdin)
 }
 
 fn drain_master(fd: RawFd) {
@@ -218,5 +225,80 @@ fn e2e_q_cancels_with_130_and_empty_stdout() {
     let (st, out, _err) = wait_exit(&mut s, 5000);
     assert_eq!(st.code(), Some(130));
     assert_eq!(out, "");
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
+
+#[test]
+fn e2e_multi_tab_outputs_multiple_lines() {
+    let mut s = spawn_pty(br#"[{"name":"item0"},{"name":"item1"},{"name":"item2"}]"#, &["--multi", "-o", "name"]);
+    sleep_drain(s.master.0, 350);
+    send_bytes(s.master.0, b"\t");
+    sleep_drain(s.master.0, 80);
+    send_bytes(s.master.0, b"\t");
+    sleep_drain(s.master.0, 120);
+    send_bytes(s.master.0, b"\r");
+    let (st, out, err) = wait_exit(&mut s, 5000);
+    assert_eq!(st.code(), Some(0), "stderr: {}", err);
+    assert_eq!(out, "item0\nitem1\n");
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
+
+#[test]
+fn e2e_global_find_nested_and_esc_restore() {
+    let input = br#"[{"name":"dirA","children":[{"name":"deep-needle-99"}]},{"name":"dirB"}]"#;
+    let mut s = spawn_pty(input, &["-o", "name"]);
+    sleep_drain(s.master.0, 350);
+    send_bytes(s.master.0, b"S");
+    sleep_drain(s.master.0, 100);
+    send_bytes(s.master.0, b"needle");
+    sleep_drain(s.master.0, 200);
+    send_bytes(s.master.0, b"\r");
+    let (st, out, err) = wait_exit(&mut s, 5000);
+    assert_eq!(st.code(), Some(0), "stderr: {}", err);
+    assert_eq!(out, "deep-needle-99\n");
+    let _ = std::fs::remove_dir_all(&s.dir);
+}
+
+#[test]
+fn e2e_streaming_renders_before_stdin_eof() {
+    use std::io::Write;
+    let (mut s, mut stdin_opt) = spawn_pty_opt(b"", &["--stream", "--input-format", "paths", "-o", "name"], false);
+    {
+        let mut stdin = stdin_opt.take().unwrap();
+        stdin.write_all(b"alpha-first\n").unwrap();
+        stdin.flush().unwrap();
+        // UI must render first line BEFORE stdin EOF while stdin still held open.
+        let mut pre_eof = Vec::new();
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < std::time::Duration::from_millis(500) {
+            unsafe {
+                let fd = s.master.0;
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+            let mut buf = [0u8; 16384];
+            let n = unsafe { libc::read(s.master.0, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if n > 0 {
+                pre_eof.extend_from_slice(&buf[..n as usize]);
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        let pre_text = String::from_utf8_lossy(&pre_eof);
+        assert!(pre_text.contains("alpha-first"), "first item must render BEFORE stdin EOF");
+        assert!(s.child.0.try_wait().unwrap().is_none(), "TUI should still be running before stdin closes");
+        stdin.write_all(b"beta-second\n").unwrap();
+        stdin.flush().unwrap();
+        sleep_drain(s.master.0, 200);
+        // Close stdin now -> EOF.
+        drop(stdin);
+    }
+    sleep_drain(s.master.0, 120);
+    send_bytes(s.master.0, b"j");
+    sleep_drain(s.master.0, 120);
+    send_bytes(s.master.0, b"\r");
+    let (st, out, err) = wait_exit(&mut s, 5000);
+    assert_eq!(st.code(), Some(0), "stderr: {}", err);
+    assert_eq!(out, "beta-second\n");
     let _ = std::fs::remove_dir_all(&s.dir);
 }

@@ -21,7 +21,7 @@ if [ -z "$item_id" ]; then
 fi
 
 item_json="$(bw get item "$item_id")" || { echo "获取条目失败" >&2; exit 1; }
-field_key="$(jq -n --argjson it "$item_json" '
+field_key="$(jq '
     [
       (if (.login.password // "") != "" then {id: "password", name: "密码"} else empty end),
       (if (.login.username // "") != "" then {id: "username", name: "用户名"} else empty end),
@@ -29,7 +29,7 @@ field_key="$(jq -n --argjson it "$item_json" '
       (if (.login.uris // []) | length > 0 then {id: "uri", name: "网址"} else empty end),
       (if (.notes // "") != "" then {id: "notes", name: "备注"} else empty end)
     ]
-' | "$YAZIUI_BIN" -o id)" || exit $?
+' <<<"$item_json" | "$YAZIUI_BIN" -o id)" || exit $?
 [ -z "$field_key" ] && exit 0
 
 case "$field_key" in
